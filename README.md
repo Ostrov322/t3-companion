@@ -72,7 +72,9 @@ Measured on Debian 13 (Linux 6.12, Python 3.13.5, 4 vCPU, 8 GiB RAM) via `PYTHON
 | `/unsub <@handle\|url\|name>` | `ACTION` | Unsubscribe from an X author or RSS feed (takes effect immediately without restarting) |
 | `/remind <when> <text>` | `ACTION` | Persistent one-shot reminder (`30m`, `3d`, `tomorrow 10:00`, `YYYY-MM-DD HH:MM`) |
 | `/tasks` | `READ` | Active reminders and background schedules with cancel buttons |
-| `/settings` | `ACTION` | Timezone, quiet hours, memory toggle, non-secret JSON export |
+| `/settings` | `ACTION` | Timezone, global mute, quiet hours, memory toggle, non-secret JSON export |
+| `/mute [project]` | `ACTION` | Globally mute all proactive notifications, or mute T3 Code alerts for a specific project |
+| `/unmute [project]` | `ACTION` | Re-enable global notifications or a muted T3 Code project (also toggleable via inline buttons in `/projects`) |
 | `/memory` | `ACTION` / `CONFIRM` | Explicit user memory (`list`, `add`, `search` via FTS5, `delete`, `clear`, `export`) |
 | `/cancel` | `ACTION` | Cancel pending confirmation prompts |
 

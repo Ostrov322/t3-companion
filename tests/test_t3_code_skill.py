@@ -21,7 +21,10 @@ class _FakeT3Adapter:
         self.threads = threads
 
     def configured_projects(self) -> list[T3ProjectEntry]:
-        return [T3ProjectEntry(name="demo", path="/tmp/demo")]
+        return [
+            T3ProjectEntry(name="demo", path="/tmp/demo"),
+            T3ProjectEntry(name="other", path="/tmp/other"),
+        ]
 
     async def get_service_info(self) -> T3ServiceInfo:
         return T3ServiceInfo(available=True, version="t3 v0.1.11", connect_enabled=False, lan_enabled=False)
@@ -143,6 +146,78 @@ class T3CodeSkillTests(unittest.IsolatedAsyncioTestCase):
             ]
             notified3 = await skill.poll_status_transitions()
             self.assertEqual(len(notified3), 1)
+
+            # Mute ONLY 'demo' project -> 'demo' stops notifying, 'other' still notifies
+            await engine.transport.inject_text("/mute demo", user_id=1001, chat_id=1001)
+            self.assertIn("заглуш", (await skill.render_projects()).text)
+
+            adapter.threads = [
+                T3ThreadSummary(
+                    thread_id="th-1",
+                    project_name="demo",
+                    project_id="pr-1",
+                    title="Build companion",
+                    status="completed",
+                    provider="antigravity",
+                    model="gemini-4-neon",
+                    link="https://app.t3.codes/threads/env/th-1",
+                    settled=False,
+                    blocked_on_wait=False,
+                    pending_background_count=0,
+                    updated_at="2026-12-26T19:01:00Z",
+                ),
+                T3ThreadSummary(
+                    thread_id="th-2",
+                    project_name="other",
+                    project_id="pr-2",
+                    title="Other task",
+                    status="running",
+                    provider="antigravity",
+                    model="gemini-4-neon",
+                    link="https://app.t3.codes/threads/env/th-2",
+                    settled=False,
+                    blocked_on_wait=False,
+                    pending_background_count=0,
+                    updated_at="2026-12-26T19:00:00Z",
+                ),
+            ]
+            # Capture baseline for th-2, muted update for th-1 suppressed
+            notified_muted = await skill.poll_status_transitions()
+            self.assertEqual(notified_muted, [])
+
+            # Now th-2 completes while demo is still muted -> ONLY th-2 notifies
+            adapter.threads[1] = T3ThreadSummary(
+                thread_id="th-2",
+                project_name="other",
+                project_id="pr-2",
+                title="Other task",
+                status="completed",
+                provider="antigravity",
+                model="gemini-4-neon",
+                link="https://app.t3.codes/threads/env/th-2",
+                settled=False,
+                blocked_on_wait=False,
+                pending_background_count=0,
+                updated_at="2026-12-26T19:02:00Z",
+            )
+            notified_other = await skill.poll_status_transitions()
+            self.assertEqual([t.project_name for t in notified_other], ["other"])
+
+            # Global /mute suppresses even 'other'
+            sent_before_mute = len(engine.bot_client.sent)
+            await engine.transport.inject_text("/mute", user_id=1001, chat_id=1001)
+            self.assertFalse(engine.notifications.is_notifications_enabled())
+            self.assertFalse(await engine.notifications.notify("should be muted"))
+            # Only the reply to /mute itself was sent
+            self.assertEqual(len(engine.bot_client.sent), sent_before_mute + 1)
+
+            # Inline button unmutes 'demo', /unmute restores global notifications
+            await engine.transport.inject_callback(
+                "t3_code:toggle_mute:demo", user_id=1001, chat_id=1001
+            )
+            self.assertFalse(skill.is_project_muted("demo"))
+            await engine.transport.inject_text("/unmute", user_id=1001, chat_id=1001)
+            self.assertTrue(engine.notifications.is_notifications_enabled())
         finally:
             await engine.stop()
             engine.storage.close()

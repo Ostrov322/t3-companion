@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
-from t3_companion.core.skill import BaseSkill, CommandRequest, SkillRuntime
+from t3_companion.core.skill import BaseSkill, CallbackRequest, CommandRequest, SkillRuntime
 from t3_companion.core.types import (
     CommandSpec,
     HealthStatus,
@@ -102,19 +103,76 @@ class T3CodeSkill(BaseSkill):
             return await self.render_threads()
         raise NotImplementedError(tool_name)
 
+    def get_muted_projects(self) -> set[str]:
+        assert self.runtime is not None
+        raw = self.runtime.storage.get_setting("t3_muted_projects")
+        if not raw:
+            return set()
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return {str(p).lower() for p in parsed}
+        except json.JSONDecodeError:
+            pass
+        return set()
+
+    def is_project_muted(self, project_name: str) -> bool:
+        return project_name.lower() in self.get_muted_projects()
+
+    def set_project_muted(self, project_name: str, muted: bool) -> str | None:
+        """Mute or unmute a configured project by name; returns canonical name or None if unknown."""
+        assert self.runtime is not None and self._adapter is not None
+        match = next(
+            (p.name for p in self._adapter.configured_projects() if p.name.lower() == project_name.lower()),
+            None,
+        )
+        if match is None:
+            return None
+        current = self.get_muted_projects()
+        if muted:
+            current.add(match.lower())
+        else:
+            current.discard(match.lower())
+        self.runtime.storage.set_setting(
+            "t3_muted_projects", json.dumps(sorted(current), ensure_ascii=False)
+        )
+        return match
+
+    async def handle_callback(self, req: CallbackRequest) -> OutgoingMessage | None:
+        assert self.runtime is not None
+        if req.action == "toggle_mute":
+            proj_name = req.payload.strip()
+            was_muted = self.is_project_muted(proj_name)
+            updated = self.set_project_muted(proj_name, muted=not was_muted)
+            if updated is None:
+                return OutgoingMessage(text=f"❓ Проект «{proj_name}» не найден в конфигурации.")
+            return await self.render_projects()
+        return None
+
     async def render_projects(self) -> OutgoingMessage:
-        assert self._adapter is not None
+        assert self.runtime is not None and self._adapter is not None
         info = await self._adapter.get_service_info()
         projects = self._adapter.configured_projects()
+        global_on = self.runtime.notifications.is_notifications_enabled()
         lines = [
-            f"📁 Проекты T3 Code ({info.version}, CLI: {'🟢 доступен' if info.available else '🔴 недоступен'})\n"
+            f"📁 Проекты T3 Code ({info.version}, CLI: {'🟢 доступен' if info.available else '🔴 недоступен'})",
+            f"Общие уведомления: {'🔔 ВКЛ' if global_on else '🔕 ВЫКЛ (/unmute)'}\n",
         ]
+        buttons: list[list[InlineButton]] = []
         if not projects:
             lines.append("Проекты не настроены. Добавьте [[t3_code.projects]] в config.toml.")
         else:
             for p in projects:
-                lines.append(f"• {p.name} — {p.path}")
-        return OutgoingMessage(text="\n".join(lines))
+                muted = self.is_project_muted(p.name)
+                bell = "🔕 заглушен" if muted else "🔔 уведомления вкл"
+                lines.append(f"• {p.name} ({bell}) — {p.path}")
+                if len(buttons) < 8:
+                    btn_label = f"🔔 Включить {p.name}" if muted else f"🔕 Заглушить {p.name}"
+                    buttons.append(
+                        [InlineButton(btn_label, callback_data=f"t3_code:toggle_mute:{p.name}")]
+                    )
+            lines.append("\nБыстрое управление: /mute <проект>, /unmute <проект>, /mute (все)")
+        return OutgoingMessage(text="\n".join(lines), buttons=buttons)
 
     async def render_threads(self, limit: int = 8) -> OutgoingMessage:
         assert self._adapter is not None
@@ -196,6 +254,8 @@ class T3CodeSkill(BaseSkill):
                 and old_updated_at != t.updated_at
             )
             if status_changed or fast_turn_finished:
+                if self.is_project_muted(t.project_name):
+                    continue
                 label = {
                     "completed": "✅ Агент завершил задачу",
                     "failed": "🔴 Задача агента завершилась с ошибкой",

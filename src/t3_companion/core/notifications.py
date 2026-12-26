@@ -41,6 +41,13 @@ class NotificationManager:
         self._default_chat_ids = list(default_chat_ids)
         self._recent_dedup: dict[str, float] = {}
 
+    def is_notifications_enabled(self) -> bool:
+        """Return False if user globally muted all proactive notifications."""
+        val = self._storage.get_setting("notifications_enabled")
+        if val is not None:
+            return val.lower() == "true"
+        return True
+
     def is_quiet_hours(self, now: datetime | None = None) -> bool:
         """Return True if local time in configured timezone falls inside quiet hours."""
         enabled_override = self._storage.get_setting("quiet_hours_enabled")
@@ -79,7 +86,11 @@ class NotificationManager:
         chat_id: int | None = None,
         now: datetime | None = None,
     ) -> bool:
-        """Send a notification if allowed by quiet hours and deduplication window."""
+        """Send a notification if allowed by global mute, quiet hours, and deduplication window."""
+        if not self.is_notifications_enabled():
+            logger.debug("Notification suppressed by global mute")
+            return False
+
         if priority != Priority.CRITICAL and self.is_quiet_hours(now):
             logger.debug("Notification suppressed by quiet hours (priority=%s)", priority)
             return False

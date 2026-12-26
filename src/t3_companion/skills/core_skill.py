@@ -46,7 +46,19 @@ class CoreSkill(BaseSkill):
                 "settings",
                 "Просмотр и изменение настроек",
                 PermissionLevel.ACTION,
-                usage="/settings [tz <Zone> | quiet on|off | memory on|off | export]",
+                usage="/settings [tz <Zone> | notify on|off | quiet on|off | memory on|off | export]",
+            ),
+            CommandSpec(
+                "mute",
+                "Отключить все уведомления или только для выбранного проекта T3",
+                PermissionLevel.ACTION,
+                usage="/mute [имя_проекта]",
+            ),
+            CommandSpec(
+                "unmute",
+                "Включить все уведомления или для выбранного проекта T3",
+                PermissionLevel.ACTION,
+                usage="/unmute [имя_проекта]",
             ),
             CommandSpec(
                 "memory",
@@ -67,6 +79,8 @@ class CoreSkill(BaseSkill):
             return await self._render_health()
         if req.command == "settings":
             return self._handle_settings(req)
+        if req.command in {"mute", "unmute"}:
+            return self._handle_mute(req, muted=(req.command == "mute"))
         if req.command == "memory":
             return self._handle_memory(req)
         if req.command == "cancel":
@@ -96,6 +110,10 @@ class CoreSkill(BaseSkill):
                 message_id=req.message_id,
             )
             return await skill.handle_command(fake_req)
+        if req.action == "toggle_notifications":
+            cur = self.runtime.notifications.is_notifications_enabled()
+            self.runtime.storage.set_setting("notifications_enabled", "false" if cur else "true")
+            return self._render_settings()
         if req.action == "toggle_quiet":
             cur = self._is_quiet_enabled()
             self.runtime.storage.set_setting("quiet_hours_enabled", "false" if cur else "true")
@@ -201,6 +219,7 @@ class CoreSkill(BaseSkill):
     def _render_settings(self) -> OutgoingMessage:
         assert self.runtime is not None
         tz = self.runtime.storage.get_setting("timezone") or self.runtime.config.app.timezone
+        notify_on = self.runtime.notifications.is_notifications_enabled()
         quiet = self._is_quiet_enabled()
         q_start = (
             self.runtime.storage.get_setting("quiet_hours_start")
@@ -212,20 +231,43 @@ class CoreSkill(BaseSkill):
         )
         mem = self._is_memory_enabled()
 
+        muted_projects_str = "нет"
+        raw_muted = self.runtime.storage.get_setting("t3_muted_projects")
+        if raw_muted:
+            try:
+                parsed = json.loads(raw_muted)
+                if isinstance(parsed, list) and parsed:
+                    muted_projects_str = ", ".join(str(p) for p in parsed)
+            except json.JSONDecodeError:
+                pass
+
         text = (
             "⚙️ Настройки ассистента\n\n"
             f"• Часовой пояс: {tz}\n"
+            f"• Все уведомления: {'🔔 вкл' if notify_on else '🔕 отключены (/unmute)'}\n"
+            f"• Заглушенные проекты T3: {muted_projects_str}\n"
             f"• Тихие часы: {'вкл' if quiet else 'выкл'} ({q_start}–{q_end})\n"
             f"• Долговременная память: {'вкл' if mem else 'выкл'}\n"
             f"• Транспорт Telegram: {self.runtime.config.telegram.transport}\n"
             f"• Режим AI: {'вкл (' + self.runtime.config.ai.default_provider + ')' if self.runtime.config.ai.enabled else 'выкл'}\n\n"
             "Команды:\n"
+            "/mute [проект] — отключить уведомления (все или в проекте)\n"
+            "/unmute [проект] — включить уведомления\n"
+            "/projects — переключение уведомлений по проектам кнопками\n"
             "/settings tz Europe/Moscow\n"
+            "/settings notify on|off\n"
             "/settings quiet on|off\n"
             "/settings memory on|off\n"
             "/settings export"
         )
         buttons = [
+            [
+                InlineButton(
+                    f"{'🔔' if notify_on else '🔕'} Уведомления: {'ВКЛ' if notify_on else 'ВЫКЛ'}",
+                    callback_data="core:toggle_notifications:",
+                ),
+                InlineButton("📁 Проекты T3", callback_data="core:cmd:projects"),
+            ],
             [
                 InlineButton(
                     f"🌙 Тихие часы: {'ВКЛ' if quiet else 'ВЫКЛ'}",
@@ -235,9 +277,44 @@ class CoreSkill(BaseSkill):
                     f"🧠 Память: {'ВКЛ' if mem else 'ВЫКЛ'}",
                     callback_data="core:toggle_memory:",
                 ),
-            ]
+            ],
         ]
         return OutgoingMessage(text=text, buttons=buttons)
+
+    def _handle_mute(self, req: CommandRequest, *, muted: bool) -> OutgoingMessage:
+        assert self.runtime is not None
+        if not req.args:
+            self.runtime.storage.set_setting("notifications_enabled", "false" if muted else "true")
+            if muted:
+                return OutgoingMessage(
+                    text="🔕 Все проактивные уведомления бота отключены.\n"
+                    "Ручные команды продолжают работать. Вернуть уведомления: /unmute",
+                    buttons=[
+                        [InlineButton("🔔 Включить уведомления", callback_data="core:toggle_notifications:")]
+                    ],
+                )
+            return OutgoingMessage(text="🔔 Проактивные уведомления бота снова включены.")
+
+        project_arg = req.args_text.strip()
+        from t3_companion.skills.t3_code_skill import T3CodeSkill
+
+        t3_skill = self.runtime.registry.get_skill("t3_code")
+        if not isinstance(t3_skill, T3CodeSkill):
+            return OutgoingMessage(text="Модуль T3 Code не зарегистрирован.")
+        updated = t3_skill.set_project_muted(project_arg, muted=muted)
+        if updated is None:
+            names = ", ".join(p.name for p in self.runtime.config.t3_code.projects) or "нет"
+            return OutgoingMessage(
+                text=f"❓ Проект «{project_arg}» не найден.\nДоступные проекты: {names}\n"
+                "Список с кнопками: /projects"
+            )
+        if muted:
+            return OutgoingMessage(
+                text=f"🔕 Уведомления для проекта T3 «{updated}» отключены.\n"
+                f"Вернуть: /unmute {updated}",
+                buttons=[[InlineButton(f"🔔 Включить {updated}", callback_data=f"t3_code:toggle_mute:{updated}")]],
+            )
+        return OutgoingMessage(text=f"🔔 Уведомления для проекта T3 «{updated}» включены.")
 
     def _handle_settings(self, req: CommandRequest) -> OutgoingMessage:
         assert self.runtime is not None
@@ -254,6 +331,12 @@ class CoreSkill(BaseSkill):
                 )
             self.runtime.storage.set_setting("timezone", tz_name)
             return OutgoingMessage(text=f"✅ Часовой пояс обновлён: {tz_name}")
+        if sub in {"notify", "notifications"} and len(req.args) >= 2 and req.args[1].lower() in {"on", "off"}:
+            val = "true" if req.args[1].lower() == "on" else "false"
+            self.runtime.storage.set_setting("notifications_enabled", val)
+            return OutgoingMessage(
+                text=f"{'🔔 Уведомления включены.' if val == 'true' else '🔕 Все уведомления отключены.'}"
+            )
         if sub == "quiet" and len(req.args) >= 2 and req.args[1].lower() in {"on", "off"}:
             val = "true" if req.args[1].lower() == "on" else "false"
             self.runtime.storage.set_setting("quiet_hours_enabled", val)

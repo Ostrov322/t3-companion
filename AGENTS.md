@@ -43,7 +43,7 @@ src/t3_companion/
 │   ├── news_clients.py      # Official RSS/Atom/YouTube reader + Official X API v2 client with daily cost cap
 │   └── ai_router.py         # OpenAI-compatible & Gemini adapters, fallback, tool guard, injection framing
 └── skills/
-    ├── core_skill.py        # /start /help /health /settings /memory /cancel
+    ├── core_skill.py        # /start /help /health /settings /mute /unmute /memory /cancel
     ├── server_monitor.py    # /status /processes + proactive hysteresis alerts
     ├── reminders.py         # /remind /tasks
     ├── gmail_skill.py       # /mail /digest /unread + daily digest + inline triage
