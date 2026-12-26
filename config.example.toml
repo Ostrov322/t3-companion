@@ -1,0 +1,127 @@
+# T3 Companion — Example Configuration (NO REAL SECRETS!)
+# Copy to config.toml (chmod 600) and supply secrets via environment variables or 0600 files.
+
+[app]
+environment = "development"            # "development" | "production"
+timezone = "Europe/Berlin"             # Explicit IANA timezone (never guessed from VPS)
+language = "ru"                        # Bot UI language ("ru")
+data_dir = "./data"                    # SQLite DB and local runtime state directory
+log_level = "INFO"                     # DEBUG | INFO | WARNING | ERROR
+log_file = ""                          # Optional path to rotating log file (empty = stdout only)
+log_max_bytes = 5242880                # 5 MiB per log file
+log_backup_count = 3
+dry_run = false                        # true = offline mode without Telegram/Gmail/real browser actions
+confirmation_ttl_seconds = 120         # Single-use CONFIRM button validity
+memory_enabled = true                  # Allow explicit user memory storage
+max_audit_entries = 5000               # Bounded audit log retention
+
+[telegram]
+# Provide bot token via env var or 0600 file (never hardcode here)
+bot_token_env = "T3_COMPANION_TELEGRAM_TOKEN"
+bot_token_file = ""
+allowed_user_ids = [123456789]         # Mandatory allowlist of Telegram User IDs
+private_chats_only = true              # Reject group/channel messages by default
+transport = "polling"                  # "polling" (recommended default) | "webhook" | "dry_run"
+poll_timeout_seconds = 30              # Telegram long polling timeout (1..50)
+request_timeout_seconds = 40           # Outbound HTTP timeout (> poll_timeout_seconds)
+max_concurrent_updates = 4
+
+# Optional Webhook settings (used only when transport = "webhook")
+# Route https://bot.example.com/telegram/webhook -> http://127.0.0.1:8787/telegram/webhook via Cloudflare Tunnel / Nginx
+webhook_listen_host = "127.0.0.1"      # Always loopback; never expose directly
+webhook_listen_port = 8787
+webhook_path = "/telegram/webhook"
+webhook_public_url = ""                # e.g. "https://bot.example.com/telegram/webhook"
+webhook_secret_token_env = "T3_COMPANION_WEBHOOK_SECRET"
+webhook_secret_token_file = ""
+webhook_max_body_bytes = 262144        # 256 KiB
+
+[notifications]
+quiet_hours_enabled = false
+quiet_hours_start = "23:00"            # Local time in app.timezone
+quiet_hours_end = "08:00"
+default_cooldown_seconds = 900         # 15 min per alert key
+dedup_window_seconds = 300             # 5 min notification deduplication
+
+[monitor]
+enabled = true
+check_interval_seconds = 60            # Set 0 to disable proactive checks until enabled
+proactive_alerts_enabled = false       # Opt-in: nothing auto-alerts without user consent
+mem_available_mb_threshold = 1024      # Alert if available RAM stays below 1024 MiB
+mem_recovery_mb_threshold = 1280       # Hysteresis recovery threshold
+disk_used_percent_threshold = 85.0
+disk_recovery_percent_threshold = 80.0
+cpu_percent_threshold = 90.0
+cpu_recovery_percent_threshold = 75.0
+hysteresis_samples = 5                 # Consecutive samples before firing (5 * 60s = 5 min)
+watched_services = [
+  "t3code.service",
+  "cloudflared.service",
+  "t3-gateway.service",
+  "t3-browser-novnc.service",
+]
+
+[gmail]
+enabled = false                        # Enable after configuring OAuth 2.0 credentials
+client_id_env = "T3_COMPANION_GMAIL_CLIENT_ID"
+client_secret_env = "T3_COMPANION_GMAIL_CLIENT_SECRET"
+token_file = "./data/gmail_oauth_token.json"
+scopes = ["https://www.googleapis.com/auth/gmail.readonly"]
+daily_digest_enabled = false           # Opt-in daily digest schedule
+daily_digest_time = "10:00"            # Local time in app.timezone
+max_messages_per_sync = 30
+allow_ai_summary = false               # Explicit opt-in required before sending email text to AI
+priority_senders = ["billing@netcup.de", "noreply@github.com"]
+ignored_senders = []
+spam_keywords = ["unsubscribe", "promo", "sale", "discount", "newsletter", "реклама", "скидка", "распродажа"]
+
+[browser]
+enabled = true
+binary = "/usr/bin/firefox-esr"
+display = ":10"                        # Existing X11 display shared with x11vnc/noVNC
+xauthority = ""                        # Optional path to .Xauthority (defaults to $HOME/.Xauthority)
+# Dedicated managed profile directory (never conflicts with an existing locked Firefox profile)
+profile_dir = "./data/firefox-managed-profile"
+novnc_url = "https://t3.example.com/tools/browser/vnc.html"
+gemini_url = "https://gemini.google.com/"
+idle_timeout_minutes = 30              # Auto-shutdown after real inactivity
+warning_before_shutdown_minutes = 5    # Send Telegram warning + Extend button before closing
+activity_check_interval_seconds = 30
+disable_session_restore = true         # Avoid reopening dozens of stale tabs on launch
+vnc_ports = [5910, 6080]               # Loopback VNC/noVNC ports checked for active viewer connections
+
+[t3_code]
+enabled = true
+cli_binary = "/opt/t3code/t3-0.1.11-linux-x64/t3"
+base_dir = ""                          # Optional override for T3CODE_HOME
+status_poll_interval_seconds = 0       # 0 = manual /threads /agents only; set e.g. 60 for completion alerts
+notifications_enabled = false          # Opt-in proactive completion/error/waiting notifications
+
+# Declare projects explicitly (official CLI lists threads per project)
+[[t3_code.projects]]
+name = "my-workspace"
+path = "/path/to/your/workspace"
+
+[ai]
+enabled = false                        # Strictly opt-in; core works 100% without AI
+default_provider = "none"              # "none" | "openai_compatible" | "gemini"
+fallback_providers = []                # Explicit fallback order, e.g. ["gemini", "openai_compatible"]
+max_concurrent_requests = 2
+request_timeout_seconds = 25
+max_context_chars = 12000
+daily_request_limit = 100
+
+[ai.models]
+classify = ""                          # Cheap/fast model for classification
+summarize = ""                         # Summarization model
+chat = ""                              # General natural-language intent routing model
+
+[ai.openai_compatible]
+base_url = ""                          # e.g. "https://api.openai.com/v1"
+api_key_env = "T3_COMPANION_OPENAI_API_KEY"
+api_key_file = ""
+
+[ai.gemini]
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+api_key_env = "T3_COMPANION_GEMINI_API_KEY"
+api_key_file = ""

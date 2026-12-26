@@ -1,0 +1,186 @@
+"""Notification delivery with quiet hours, priorities, deduplication, cooldown, and hysteresis."""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from t3_companion.config import NotificationsConfig
+from t3_companion.core.storage import SQLiteStorage
+from t3_companion.core.types import InlineButton, OutgoingMessage, Priority
+
+DeliverFunc = Callable[[int, OutgoingMessage], Awaitable[None]]
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_hhmm(value: str) -> tuple[int, int]:
+    h, m = value.split(":")
+    return int(h), int(m)
+
+
+class NotificationManager:
+    """Controls proactive user notifications to avoid spam while honoring quiet hours."""
+
+    def __init__(
+        self,
+        *,
+        config: NotificationsConfig,
+        timezone: ZoneInfo,
+        storage: SQLiteStorage,
+        deliver: DeliverFunc,
+        default_chat_ids: list[int],
+    ) -> None:
+        self._config = config
+        self._tz = timezone
+        self._storage = storage
+        self._deliver = deliver
+        self._default_chat_ids = list(default_chat_ids)
+        self._recent_dedup: dict[str, float] = {}
+
+    def is_quiet_hours(self, now: datetime | None = None) -> bool:
+        """Return True if local time in configured timezone falls inside quiet hours."""
+        enabled_override = self._storage.get_setting("quiet_hours_enabled")
+        enabled = (
+            enabled_override.lower() == "true"
+            if enabled_override is not None
+            else self._config.quiet_hours_enabled
+        )
+        if not enabled:
+            return False
+
+        start_str = self._storage.get_setting("quiet_hours_start") or self._config.quiet_hours_start
+        end_str = self._storage.get_setting("quiet_hours_end") or self._config.quiet_hours_end
+        sh, sm = _parse_hhmm(start_str)
+        eh, em = _parse_hhmm(end_str)
+
+        local = (now or datetime.now(self._tz)).astimezone(self._tz)
+        current_min = local.hour * 60 + local.minute
+        start_min = sh * 60 + sm
+        end_min = eh * 60 + em
+
+        if start_min == end_min:
+            return False
+        if start_min < end_min:
+            return start_min <= current_min < end_min
+        # Overnight window (e.g., 23:00 -> 08:00)
+        return current_min >= start_min or current_min < end_min
+
+    async def notify(
+        self,
+        text: str,
+        *,
+        priority: Priority = Priority.NORMAL,
+        dedup_key: str | None = None,
+        buttons: list[list[InlineButton]] | None = None,
+        chat_id: int | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Send a notification if allowed by quiet hours and deduplication window."""
+        if priority != Priority.CRITICAL and self.is_quiet_hours(now):
+            logger.debug("Notification suppressed by quiet hours (priority=%s)", priority)
+            return False
+
+        now_mono = time.monotonic()
+        if dedup_key:
+            last_sent = self._recent_dedup.get(dedup_key)
+            if last_sent is not None and (now_mono - last_sent) < self._config.dedup_window_seconds:
+                logger.debug("Notification deduplicated (key=%s)", dedup_key)
+                return False
+            self._recent_dedup[dedup_key] = now_mono
+
+        targets = [chat_id] if chat_id is not None else self._default_chat_ids
+        if not targets:
+            return False
+
+        msg = OutgoingMessage(text=text, buttons=buttons or [])
+        for target in targets:
+            await self._deliver(target, msg)
+        return True
+
+    async def evaluate_threshold_alert(
+        self,
+        *,
+        alert_key: str,
+        breached: bool,
+        recovered: bool,
+        hysteresis_samples: int,
+        alert_text: str,
+        recovery_text: str,
+        priority: Priority = Priority.HIGH,
+        cooldown_seconds: int | None = None,
+        now_ts: float | None = None,
+    ) -> str:
+        """Evaluate a stateful alert with debounce, hysteresis, cooldown, and recovery notice.
+
+        Returns one of: 'alerted', 'recovered', 'suppressed', 'idle'.
+        """
+        ts = now_ts if now_ts is not None else time.time()
+        cooldown = (
+            cooldown_seconds
+            if cooldown_seconds is not None
+            else self._config.default_cooldown_seconds
+        )
+        state = self._storage.get_alert_state(alert_key) or {
+            "active": 0,
+            "breach_count": 0,
+            "last_notified_at": 0.0,
+            "last_message": "",
+        }
+        active = bool(state["active"])
+        breach_count = int(state["breach_count"])
+        last_notified = float(state["last_notified_at"])
+
+        if breached:
+            breach_count += 1
+            if not active and breach_count >= hysteresis_samples:
+                if (ts - last_notified) >= cooldown:
+                    sent = await self.notify(alert_text, priority=priority)
+                    self._storage.save_alert_state(
+                        alert_key=alert_key,
+                        active=True,
+                        breach_count=breach_count,
+                        last_notified_at=ts if sent else last_notified,
+                        last_message=alert_text,
+                    )
+                    return "alerted" if sent else "suppressed"
+                self._storage.save_alert_state(
+                    alert_key=alert_key,
+                    active=True,
+                    breach_count=breach_count,
+                    last_notified_at=last_notified,
+                    last_message=alert_text,
+                )
+                return "suppressed"
+            self._storage.save_alert_state(
+                alert_key=alert_key,
+                active=active,
+                breach_count=breach_count,
+                last_notified_at=last_notified,
+                last_message=str(state["last_message"]),
+            )
+            return "idle"
+
+        if active and recovered:
+            sent = await self.notify(recovery_text, priority=Priority.NORMAL)
+            self._storage.save_alert_state(
+                alert_key=alert_key,
+                active=False,
+                breach_count=0,
+                last_notified_at=ts if sent else last_notified,
+                last_message=recovery_text,
+            )
+            return "recovered" if sent else "suppressed"
+
+        if not active and breach_count > 0:
+            self._storage.save_alert_state(
+                alert_key=alert_key,
+                active=False,
+                breach_count=0,
+                last_notified_at=last_notified,
+                last_message=str(state["last_message"]),
+            )
+        return "idle"

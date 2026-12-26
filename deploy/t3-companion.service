@@ -1,0 +1,51 @@
+# Hardened systemd unit for T3 Companion
+# Review paths, user, and EnvironmentFile before installing to /etc/systemd/system/t3-companion.service.
+# Do NOT install or enable until you have reviewed config.toml and verified `check-config`.
+
+[Unit]
+Description=T3 Companion — Personal Autonomous VPS Assistant
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Recommended: run as a dedicated unprivileged user (or your non-root T3 user if sharing X11/T3 CLI)
+User=t3-companion
+Group=t3-companion
+WorkingDirectory=/opt/t3-companion
+Environment=PYTHONPATH=/opt/t3-companion/src
+EnvironmentFile=-/etc/t3-companion/secrets.env
+UMask=0077
+
+# Validate configuration and secrets before starting the daemon
+ExecStartPre=/usr/bin/python3 -m t3_companion check-config --config /etc/t3-companion/config.toml --require-secrets
+ExecStart=/usr/bin/python3 -m t3_companion run --config /etc/t3-companion/config.toml
+
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+
+# Resource limits (aligned with 8 GiB VPS envelope)
+MemoryHigh=96M
+MemoryMax=128M
+CPUQuota=50%
+TasksMax=64
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/t3-companion /var/log/t3-companion
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,217 @@
+"""Phase 4 T3 Code read-only integration skill: /projects, /threads, /agents, and status alerts."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from t3_companion.core.skill import BaseSkill, CommandRequest, SkillRuntime
+from t3_companion.core.types import (
+    CommandSpec,
+    HealthStatus,
+    InlineButton,
+    OutgoingMessage,
+    PermissionLevel,
+    Priority,
+    ToolSpec,
+)
+from t3_companion.integrations.t3_code import (
+    T3CodeAdapterProtocol,
+    T3CodeCLIAdapter,
+    T3ThreadSummary,
+)
+
+_ACTIVE_STATUSES: frozenset[str] = frozenset({"running", "starting", "preparing", "queued"})
+_NOTIFY_STATUSES: frozenset[str] = frozenset({"completed", "failed", "waiting", "interrupted"})
+
+
+def _status_icon(status: str) -> str:
+    return {
+        "running": "🟢",
+        "starting": "🟡",
+        "preparing": "🟡",
+        "queued": "⏳",
+        "waiting": "❓",
+        "completed": "✅",
+        "failed": "🔴",
+        "interrupted": "🟠",
+        "idle": "⚪",
+    }.get(status, "⚪")
+
+
+class T3CodeSkill(BaseSkill):
+    """Strictly read-only T3 Code skill backed by the official T3 CLI adapter."""
+
+    name = "t3_code"
+    description = "Read-only мониторинг проектов, тредов и агентов T3 Code"
+
+    def __init__(self, adapter: T3CodeAdapterProtocol | None = None) -> None:
+        super().__init__()
+        self._adapter = adapter
+
+    @property
+    def commands(self) -> list[CommandSpec]:
+        return [
+            CommandSpec("projects", "Подключённые проекты T3 Code", PermissionLevel.READ),
+            CommandSpec("threads", "Последние треды T3 Code", PermissionLevel.READ),
+            CommandSpec("agents", "Активные и ожидающие ответа агенты T3 Code", PermissionLevel.READ),
+        ]
+
+    @property
+    def tools(self) -> list[ToolSpec]:
+        return [
+            ToolSpec(
+                name="list_t3_agents",
+                description="List currently running or waiting T3 Code agents (read-only)",
+                permission=PermissionLevel.READ,
+            ),
+            ToolSpec(
+                name="list_t3_threads",
+                description="List recent T3 Code threads and their completion statuses (read-only)",
+                permission=PermissionLevel.READ,
+            ),
+        ]
+
+    async def setup(self, runtime: SkillRuntime) -> None:
+        await super().setup(runtime)
+        if self._adapter is None:
+            self._adapter = T3CodeCLIAdapter(runtime.config.t3_code)
+        runtime.scheduler.register_handler("t3_code.poll_status", self._scheduled_poll)
+        cfg = runtime.config.t3_code
+        if cfg.enabled and cfg.notifications_enabled and cfg.status_poll_interval_seconds > 0:
+            runtime.scheduler.schedule_interval(
+                job_id="sys:t3_code_poll",
+                handler="t3_code.poll_status",
+                interval_seconds=cfg.status_poll_interval_seconds,
+            )
+
+    async def handle_command(self, req: CommandRequest) -> OutgoingMessage:
+        if req.command == "projects":
+            return await self.render_projects()
+        if req.command == "threads":
+            return await self.render_threads()
+        if req.command == "agents":
+            return await self.render_agents()
+        return OutgoingMessage(text="Неизвестная команда T3 Code.")
+
+    async def invoke_tool(
+        self, tool_name: str, arguments: dict[str, Any], *, chat_id: int, user_id: int
+    ) -> OutgoingMessage:
+        if tool_name == "list_t3_agents":
+            return await self.render_agents()
+        if tool_name == "list_t3_threads":
+            return await self.render_threads()
+        raise NotImplementedError(tool_name)
+
+    async def render_projects(self) -> OutgoingMessage:
+        assert self._adapter is not None
+        info = await self._adapter.get_service_info()
+        projects = self._adapter.configured_projects()
+        lines = [
+            f"📁 Проекты T3 Code ({info.version}, CLI: {'🟢 доступен' if info.available else '🔴 недоступен'})\n"
+        ]
+        if not projects:
+            lines.append("Проекты не настроены. Добавьте [[t3_code.projects]] в config.toml.")
+        else:
+            for p in projects:
+                lines.append(f"• {p.name} — {p.path}")
+        return OutgoingMessage(text="\n".join(lines))
+
+    async def render_threads(self, limit: int = 8) -> OutgoingMessage:
+        assert self._adapter is not None
+        threads = await self._adapter.list_all_threads(limit_per_project=limit)
+        if not threads:
+            return OutgoingMessage(text="📭 Треды T3 Code не найдены (или проекты не настроены).")
+
+        lines = ["🧵 Последние треды T3 Code (read-only):\n"]
+        buttons: list[list[InlineButton]] = []
+        for t in threads[:limit]:
+            icon = _status_icon(t.status)
+            model_part = f" | {t.model}" if t.model else ""
+            lines.append(f"{icon} [{t.project_name}] {t.title} — {t.status}{model_part}")
+            if t.link and len(buttons) < 5:
+                buttons.append([InlineButton(f"🔗 {t.title[:28]}", url=t.link)])
+        return OutgoingMessage(text="\n".join(lines), buttons=buttons)
+
+    async def render_agents(self) -> OutgoingMessage:
+        assert self._adapter is not None
+        threads = await self._adapter.list_all_threads(limit_per_project=15)
+        active = [t for t in threads if t.status in _ACTIVE_STATUSES]
+        waiting = [t for t in threads if t.status == "waiting" or t.blocked_on_wait]
+        recent_done = [t for t in threads if t.status in {"completed", "failed"}][:3]
+
+        lines = ["🤖 Агенты T3 Code\n"]
+        buttons: list[list[InlineButton]] = []
+
+        if active:
+            lines.append(f"🟢 Активные ({len(active)}):")
+            for t in active:
+                lines.append(f"• [{t.project_name}] {t.title} ({t.status}, {t.model or t.provider})")
+                if t.link and len(buttons) < 5:
+                    buttons.append([InlineButton(f"🔗 {t.title[:28]}", url=t.link)])
+        else:
+            lines.append("⚪ Сейчас активных агентов нет.")
+
+        if waiting:
+            lines.append(f"\n❓ Ожидают ответа ({len(waiting)}):")
+            for t in waiting:
+                lines.append(f"• [{t.project_name}] {t.title}")
+                if t.link and len(buttons) < 6:
+                    buttons.append([InlineButton(f"❓ {t.title[:28]}", url=t.link)])
+
+        if recent_done:
+            lines.append("\n📌 Недавно завершённые:")
+            for t in recent_done:
+                lines.append(f"• {_status_icon(t.status)} [{t.project_name}] {t.title} ({t.status})")
+
+        return OutgoingMessage(text="\n".join(lines), buttons=buttons)
+
+    async def _scheduled_poll(self, payload: dict[str, Any]) -> None:
+        await self.poll_status_transitions()
+
+    async def poll_status_transitions(self) -> list[T3ThreadSummary]:
+        """Detect thread state transitions (completed / failed / waiting) and notify once."""
+        assert self.runtime is not None and self._adapter is not None
+        threads = await self._adapter.list_all_threads(limit_per_project=15)
+        prev = self.runtime.storage.get_t3_snapshots()
+        notified: list[T3ThreadSummary] = []
+
+        for t in threads:
+            old = prev.get(t.thread_id)
+            old_status = old["status"] if old else None
+            self.runtime.storage.save_t3_snapshot(
+                thread_id=t.thread_id,
+                project_name=t.project_name,
+                title=t.title,
+                status=t.status,
+                link=t.link,
+                updated_at=t.updated_at,
+            )
+            if old_status is None:
+                continue  # Baseline capture — do not spam on first observation
+            if old_status != t.status and t.status in _NOTIFY_STATUSES:
+                label = {
+                    "completed": "✅ Агент завершил задачу",
+                    "failed": "🔴 Задача агента завершилась с ошибкой",
+                    "waiting": "❓ Агент ожидает вашего ответа",
+                    "interrupted": "🟠 Задача агента прервана",
+                }.get(t.status, f"ℹ️ Статус изменён: {t.status}")
+                prio = Priority.HIGH if t.status in {"failed", "waiting"} else Priority.NORMAL
+                btns = [[InlineButton("🔗 Открыть тред", url=t.link)]] if t.link else []
+                await self.runtime.notifications.notify(
+                    f"{label}\n[{t.project_name}] {t.title}",
+                    priority=prio,
+                    dedup_key=f"t3:{t.thread_id}:{t.status}:{t.updated_at}",
+                    buttons=btns,
+                )
+                notified.append(t)
+        return notified
+
+    async def health_check(self) -> HealthStatus:
+        if self._adapter is None:
+            return HealthStatus(name=self.name, ok=False, detail="adapter missing")
+        info = await self._adapter.get_service_info()
+        return HealthStatus(
+            name=self.name,
+            ok=info.available,
+            detail=f"{info.version} (read-only CLI)" if info.available else info.detail,
+        )

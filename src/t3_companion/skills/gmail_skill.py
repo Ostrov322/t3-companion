@@ -1,0 +1,383 @@
+"""Phase 2 Gmail Assistant skill: read-only Gmail API, rule-based filter, daily digest, OTP scrubber."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from t3_companion.core.skill import BaseSkill, CallbackRequest, CommandRequest, SkillRuntime
+from t3_companion.core.types import (
+    CommandSpec,
+    HealthStatus,
+    InlineButton,
+    OutgoingMessage,
+    PermissionLevel,
+    Priority,
+    ToolSpec,
+)
+from t3_companion.integrations.ai_router import AIRouter, contains_injection_attempt
+from t3_companion.integrations.gmail_client import (
+    GmailClientProtocol,
+    GmailMessage,
+    OfficialGmailClient,
+    scrub_sensitive_text,
+)
+
+_IMPORTANT_KEYWORDS: tuple[str, ...] = (
+    "invoice",
+    "billing",
+    "payment",
+    "renewal",
+    "security",
+    "alert",
+    "account",
+    "suspended",
+    "expiring",
+    "счёт",
+    "счет",
+    "оплата",
+    "продление",
+    "подписк",
+    "безопасност",
+)
+
+
+def classify_message_rules(
+    msg: GmailMessage,
+    *,
+    priority_senders: set[str],
+    ignored_senders: set[str],
+    spam_keywords: list[str],
+) -> str:
+    """Deterministic, zero-AI mail classifier returning 'important', 'interesting', or 'filtered'."""
+    sender = msg.sender_email.lower()
+    domain = sender.split("@", 1)[-1] if "@" in sender else sender
+    labels = {lb.upper() for lb in msg.labels}
+
+    if sender in ignored_senders or domain in ignored_senders:
+        return "filtered"
+    if sender in priority_senders or domain in priority_senders:
+        return "important"
+    if "SPAM" in labels or "TRASH" in labels or "CATEGORY_PROMOTIONS" in labels:
+        return "filtered"
+
+    combined = f"{msg.subject}\n{msg.snippet}".lower()
+    if any(kw in combined for kw in _IMPORTANT_KEYWORDS):
+        return "important"
+
+    if msg.list_unsubscribe or "CATEGORY_SOCIAL" in labels:
+        if any(kw.lower() in combined for kw in spam_keywords):
+            return "filtered"
+        return "filtered"
+
+    if any(kw.lower() in combined for kw in spam_keywords):
+        return "filtered"
+
+    if "IMPORTANT" in labels or "CATEGORY_PERSONAL" in labels or "CATEGORY_UPDATES" in labels:
+        return "interesting"
+    return "interesting"
+
+
+class GmailSkill(BaseSkill):
+    """Strictly read-only Gmail assistant with rule-based filtering, dedup, and inline triage."""
+
+    name = "gmail"
+    description = "Чтение и фильтрация Gmail (read-only), ежедневная сводка"
+
+    def __init__(
+        self,
+        client: GmailClientProtocol | None = None,
+        ai_router: AIRouter | None = None,
+    ) -> None:
+        super().__init__()
+        self._client = client
+        self._ai_router = ai_router
+        self._cache: dict[str, GmailMessage] = {}
+
+    @property
+    def commands(self) -> list[CommandSpec]:
+        return [
+            CommandSpec("mail", "Проверить новые письма в Gmail", PermissionLevel.READ),
+            CommandSpec("digest", "Сформировать сводку по почте", PermissionLevel.READ),
+            CommandSpec("unread", "Показать непрочитанные письма", PermissionLevel.READ),
+        ]
+
+    @property
+    def tools(self) -> list[ToolSpec]:
+        return [
+            ToolSpec(
+                name="check_mail",
+                description="Check new or unread Gmail messages and return a filtered summary (read-only)",
+                permission=PermissionLevel.READ,
+            ),
+        ]
+
+    async def setup(self, runtime: SkillRuntime) -> None:
+        await super().setup(runtime)
+        if self._client is None:
+            self._client = OfficialGmailClient(runtime.config.gmail)
+        runtime.scheduler.register_handler("gmail.daily_digest", self._run_daily_digest)
+        cfg = runtime.config.gmail
+        if cfg.enabled and cfg.daily_digest_enabled:
+            tz_name = runtime.storage.get_setting("timezone") or runtime.config.app.timezone
+            runtime.scheduler.schedule_daily(
+                job_id="sys:gmail_daily_digest",
+                handler="gmail.daily_digest",
+                hhmm=cfg.daily_digest_time,
+                timezone=tz_name,
+            )
+
+    def _sender_sets(self) -> tuple[set[str], set[str]]:
+        assert self.runtime is not None
+        priority = {s.lower().strip() for s in self.runtime.config.gmail.priority_senders}
+        ignored = {s.lower().strip() for s in self.runtime.config.gmail.ignored_senders}
+        for pattern, rtype in self.runtime.storage.list_gmail_rules().items():
+            if rtype == "priority":
+                priority.add(pattern)
+                ignored.discard(pattern)
+            elif rtype == "ignore":
+                ignored.add(pattern)
+                priority.discard(pattern)
+        return priority, ignored
+
+    async def handle_command(self, req: CommandRequest) -> OutgoingMessage:
+        if req.command in {"mail", "digest"}:
+            return await self.build_digest(incremental=(req.command == "mail"))
+        if req.command == "unread":
+            return await self.list_unread()
+        return OutgoingMessage(text="Неизвестная почтовая команда.")
+
+    async def invoke_tool(
+        self, tool_name: str, arguments: dict[str, Any], *, chat_id: int, user_id: int
+    ) -> OutgoingMessage:
+        return await self.build_digest(incremental=True)
+
+    async def handle_callback(self, req: CallbackRequest) -> OutgoingMessage | None:
+        assert self.runtime is not None
+        msg_id = req.payload
+        if req.action == "detail":
+            msg = self._cache.get(msg_id)
+            if msg is not None:
+                safe_subj = scrub_sensitive_text(msg.subject)
+                safe_body = scrub_sensitive_text(msg.body_text or msg.snippet)[:1200]
+                inj_warn = (
+                    "\n\n⚠️ Обнаружены признаки подозрительных инструкций в тексте письма — "
+                    "текст показан исключительно как данные."
+                    if contains_injection_attempt(msg.body_text)
+                    else ""
+                )
+                return OutgoingMessage(
+                    text=(
+                        f"✉️ {safe_subj}\n"
+                        f"От: {msg.sender_name} <{msg.sender_email}>\n\n"
+                        f"{safe_body}{inj_warn}"
+                    ),
+                    buttons=[
+                        [
+                            InlineButton("🌐 Открыть в Gmail", url=msg.gmail_web_url),
+                        ],
+                        [
+                            InlineButton(
+                                "⭐ В важные", callback_data=f"gmail:priority:{msg.message_id}"
+                            ),
+                            InlineButton(
+                                "🔇 Игнорировать", callback_data=f"gmail:ignore:{msg.message_id}"
+                            ),
+                        ],
+                    ],
+                )
+            stored = self.runtime.storage.get_gmail_message(msg_id)
+            if stored:
+                return OutgoingMessage(
+                    text=(
+                        f"✉️ {scrub_sensitive_text(str(stored['subject']))}\n"
+                        f"От: {stored['sender']}\n\n"
+                        f"{scrub_sensitive_text(str(stored['snippet']))}"
+                    )
+                )
+            return OutgoingMessage(text="Письмо больше недоступно в локальном кэше.")
+
+        if req.action in {"ignore", "priority"}:
+            msg = self._cache.get(msg_id)
+            sender = msg.sender_email if msg else ""
+            if not sender:
+                stored = self.runtime.storage.get_gmail_message(msg_id)
+                sender = str(stored["sender"]) if stored else ""
+            if not sender:
+                return OutgoingMessage(text="Не удалось определить отправителя.")
+            self.runtime.storage.set_gmail_rule(sender, req.action)
+            verb = "добавлен в игнорируемые 🔇" if req.action == "ignore" else "добавлен в важные ⭐"
+            return OutgoingMessage(text=f"✅ Отправитель {sender} {verb}.")
+        return None
+
+    async def list_unread(self) -> OutgoingMessage:
+        assert self.runtime is not None and self._client is not None
+        if not self._client.is_configured():
+            return OutgoingMessage(
+                text=(
+                    "📬 Gmail API ещё не подключён.\n"
+                    "Настройте OAuth 2.0 (`gmail.readonly`) по инструкции в docs/setup-telegram-gmail.md "
+                    "и выполните `t3-companion gmail-auth`."
+                )
+            )
+        msgs = await self._client.list_unread_messages(
+            max_results=self.runtime.config.gmail.max_messages_per_sync
+        )
+        if not msgs:
+            return OutgoingMessage(text="📭 Непрочитанных писем нет.")
+        return await self._format_messages_digest(msgs, title="📬 Непрочитанные письма", record_seen=False)
+
+    async def build_digest(self, *, incremental: bool = True) -> OutgoingMessage:
+        assert self.runtime is not None and self._client is not None
+        if not self._client.is_configured():
+            return OutgoingMessage(
+                text=(
+                    "📬 Gmail API не настроен или отключён (`gmail.enabled = false`).\n"
+                    "Подключите OAuth 2.0 (`gmail.readonly`) по инструкции в docs/setup-telegram-gmail.md."
+                )
+            )
+        last_sync_str = self.runtime.storage.get_setting("gmail_last_sync_epoch")
+        after_epoch = int(float(last_sync_str)) if (incremental and last_sync_str) else None
+        raw_msgs = await self._client.list_recent_messages(
+            after_epoch=after_epoch,
+            max_results=self.runtime.config.gmail.max_messages_per_sync,
+        )
+        new_msgs = [
+            m
+            for m in raw_msgs
+            if not (incremental and self.runtime.storage.is_gmail_message_seen(m.message_id))
+        ]
+        if raw_msgs:
+            newest_ts = max(m.received_at for m in raw_msgs)
+            self.runtime.storage.set_setting("gmail_last_sync_epoch", str(int(newest_ts)))
+
+        if not new_msgs:
+            return OutgoingMessage(text="📭 Новых важных писем с момента последней проверки нет.")
+
+        tz = ZoneInfo(
+            self.runtime.storage.get_setting("timezone") or self.runtime.config.app.timezone
+        )
+        today = datetime.now(tz).strftime("%d.%m.%Y")
+        return await self._format_messages_digest(
+            new_msgs, title=f"📬 Почта за {today}", record_seen=True
+        )
+
+    async def _format_messages_digest(
+        self, msgs: list[GmailMessage], *, title: str, record_seen: bool
+    ) -> OutgoingMessage:
+        assert self.runtime is not None
+        priority_set, ignored_set = self._sender_sets()
+        spam_kw = self.runtime.config.gmail.spam_keywords
+
+        # Deduplicate by thread_id keeping the latest message per thread
+        by_thread: dict[str, GmailMessage] = {}
+        for m in sorted(msgs, key=lambda x: x.received_at):
+            by_thread[m.thread_id] = m
+        deduped = list(by_thread.values())
+
+        important: list[GmailMessage] = []
+        interesting: list[GmailMessage] = []
+        filtered_count = 0
+
+        for m in deduped:
+            cat = classify_message_rules(
+                m,
+                priority_senders=priority_set,
+                ignored_senders=ignored_set,
+                spam_keywords=spam_kw,
+            )
+            self._cache[m.message_id] = m
+            if record_seen:
+                self.runtime.storage.record_gmail_message(
+                    message_id=m.message_id,
+                    thread_id=m.thread_id,
+                    sender=m.sender_email,
+                    subject=scrub_sensitive_text(m.subject),
+                    category=cat,
+                    received_at=m.received_at,
+                    snippet=scrub_sensitive_text(m.snippet),
+                    notified=(cat in {"important", "interesting"}),
+                )
+            if cat == "important":
+                important.append(m)
+            elif cat == "interesting":
+                interesting.append(m)
+            else:
+                filtered_count += 1
+
+        if not important and not interesting:
+            return OutgoingMessage(
+                text=f"📭 Важных писем нет. Отфильтровано несущественных писем: {filtered_count}."
+            )
+
+        lines: list[str] = [title, ""]
+        buttons: list[list[InlineButton]] = []
+
+        if important:
+            lines.append("🔴 Важное")
+            for m in important[:8]:
+                summary = await self._summarize_one(m)
+                lines.append(f"• {m.sender_name} — {summary}")
+                buttons.append(
+                    [
+                        InlineButton(f"🔎 {m.sender_name[:18]}", callback_data=f"gmail:detail:{m.message_id}"),
+                        InlineButton("🌐 Gmail", url=m.gmail_web_url),
+                        InlineButton("🔇", callback_data=f"gmail:ignore:{m.message_id}"),
+                    ]
+                )
+            lines.append("")
+
+        if interesting:
+            lines.append("🟡 Интересное")
+            for m in interesting[:8]:
+                summary = await self._summarize_one(m)
+                lines.append(f"• {m.sender_name} — {summary}")
+                if len(buttons) < 8:
+                    buttons.append(
+                        [
+                            InlineButton(f"🔎 {m.sender_name[:18]}", callback_data=f"gmail:detail:{m.message_id}"),
+                            InlineButton("⭐", callback_data=f"gmail:priority:{m.message_id}"),
+                            InlineButton("🔇", callback_data=f"gmail:ignore:{m.message_id}"),
+                        ]
+                    )
+            lines.append("")
+
+        if filtered_count > 0:
+            lines.append(f"Отфильтровано несущественных писем: {filtered_count}.")
+
+        return OutgoingMessage(text="\n".join(lines).strip(), buttons=buttons)
+
+    async def _summarize_one(self, msg: GmailMessage) -> str:
+        assert self.runtime is not None
+        safe_subject = scrub_sensitive_text(msg.subject)
+        if (
+            self.runtime.config.gmail.allow_ai_summary
+            and self._ai_router is not None
+            and self._ai_router.enabled
+        ):
+            try:
+                raw = f"From: {msg.sender_name}\nSubject: {safe_subject}\nBody: {scrub_sensitive_text(msg.snippet)}"
+                ai_sum = await self._ai_router.summarize_untrusted(label="gmail_message", content=raw)
+                if ai_sum:
+                    return scrub_sensitive_text(ai_sum)
+            except Exception:
+                pass
+        return safe_subject
+
+    async def _run_daily_digest(self, payload: dict[str, Any]) -> None:
+        assert self.runtime is not None and self._client is not None
+        if not self._client.is_configured():
+            return
+        msg = await self.build_digest(incremental=True)
+        # Do not disturb user if nothing important/interesting arrived
+        if msg.text.startswith("📭"):
+            return
+        await self.runtime.notifications.notify(
+            msg.text, priority=Priority.NORMAL, buttons=msg.buttons
+        )
+
+    async def health_check(self) -> HealthStatus:
+        if self._client and self._client.is_configured():
+            return HealthStatus(name=self.name, ok=True, detail="OAuth configured (read-only)")
+        return HealthStatus(name=self.name, ok=True, detail="disabled / awaiting OAuth setup")

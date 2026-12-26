@@ -1,0 +1,407 @@
+"""Typed configuration loading, validation, and secret resolution."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from t3_companion.logging_setup import GLOBAL_REDACTOR
+
+
+class ConfigError(ValueError):
+    """Raised when configuration is malformed or violates security constraints."""
+
+
+def resolve_secret(env_name: str = "", file_path: str = "") -> str:
+    """Resolve a secret from a 0600 file or environment variable and register it for redaction."""
+    value = ""
+    if file_path:
+        path = Path(file_path).expanduser()
+        if not path.is_file():
+            raise ConfigError(f"Secret file not found: {path}")
+        value = path.read_text(encoding="utf-8").strip()
+    elif env_name:
+        value = os.environ.get(env_name, "").strip()
+    if value:
+        GLOBAL_REDACTOR.register(value)
+    return value
+
+
+def _validate_hhmm(value: str, field_name: str) -> None:
+    parts = value.split(":")
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        raise ConfigError(f"{field_name} must be HH:MM (24h), got: {value!r}")
+    hour, minute = int(parts[0]), int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ConfigError(f"{field_name} out of range: {value!r}")
+
+
+def _validate_no_url_credentials(url: str, field_name: str) -> None:
+    if not url:
+        return
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ConfigError(f"{field_name} must be a valid http(s) URL, got: {url!r}")
+    if parsed.username or parsed.password:
+        raise ConfigError(f"{field_name} must not embed credentials in URL")
+    lowered_query = parsed.query.lower()
+    for forbidden in ("password=", "passwd=", "token=", "secret=", "api_key="):
+        if forbidden in lowered_query:
+            raise ConfigError(f"{field_name} must not pass secrets or passwords in query string")
+
+
+@dataclass(slots=True)
+class AppConfig:
+    environment: str = "development"
+    timezone: str = "Europe/Berlin"
+    language: str = "ru"
+    data_dir: str = "./data"
+    log_level: str = "INFO"
+    log_file: str = ""
+    log_max_bytes: int = 5 * 1024 * 1024
+    log_backup_count: int = 3
+    dry_run: bool = False
+    confirmation_ttl_seconds: int = 120
+    memory_enabled: bool = True
+    max_audit_entries: int = 5000
+
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.timezone)
+
+    @property
+    def db_path(self) -> Path:
+        return Path(self.data_dir).expanduser() / "t3_companion.db"
+
+
+@dataclass(slots=True)
+class TelegramConfig:
+    bot_token_env: str = "T3_COMPANION_TELEGRAM_TOKEN"
+    bot_token_file: str = ""
+    allowed_user_ids: list[int] = field(default_factory=list)
+    private_chats_only: bool = True
+    transport: str = "polling"  # polling | webhook | dry_run
+    poll_timeout_seconds: int = 30
+    request_timeout_seconds: int = 40
+    max_concurrent_updates: int = 4
+    webhook_listen_host: str = "127.0.0.1"
+    webhook_listen_port: int = 8787
+    webhook_path: str = "/telegram/webhook"
+    webhook_public_url: str = ""
+    webhook_secret_token_env: str = "T3_COMPANION_WEBHOOK_SECRET"
+    webhook_secret_token_file: str = ""
+    webhook_max_body_bytes: int = 262_144
+
+    def get_bot_token(self) -> str:
+        return resolve_secret(self.bot_token_env, self.bot_token_file)
+
+    def get_webhook_secret(self) -> str:
+        return resolve_secret(self.webhook_secret_token_env, self.webhook_secret_token_file)
+
+
+@dataclass(slots=True)
+class NotificationsConfig:
+    quiet_hours_enabled: bool = False
+    quiet_hours_start: str = "23:00"
+    quiet_hours_end: str = "08:00"
+    default_cooldown_seconds: int = 900
+    dedup_window_seconds: int = 300
+
+
+@dataclass(slots=True)
+class MonitorConfig:
+    enabled: bool = True
+    check_interval_seconds: int = 60
+    proactive_alerts_enabled: bool = False
+    mem_available_mb_threshold: int = 1024
+    mem_recovery_mb_threshold: int = 1280
+    disk_used_percent_threshold: float = 85.0
+    disk_recovery_percent_threshold: float = 80.0
+    cpu_percent_threshold: float = 90.0
+    cpu_recovery_percent_threshold: float = 75.0
+    hysteresis_samples: int = 5
+    watched_services: list[str] = field(
+        default_factory=lambda: [
+            "t3code.service",
+            "cloudflared.service",
+            "t3-gateway.service",
+            "t3-browser-novnc.service",
+        ]
+    )
+
+
+@dataclass(slots=True)
+class GmailConfig:
+    enabled: bool = False
+    client_id_env: str = "T3_COMPANION_GMAIL_CLIENT_ID"
+    client_secret_env: str = "T3_COMPANION_GMAIL_CLIENT_SECRET"
+    token_file: str = "./data/gmail_oauth_token.json"
+    scopes: list[str] = field(
+        default_factory=lambda: ["https://www.googleapis.com/auth/gmail.readonly"]
+    )
+    daily_digest_enabled: bool = False
+    daily_digest_time: str = "10:00"
+    max_messages_per_sync: int = 30
+    allow_ai_summary: bool = False
+    priority_senders: list[str] = field(default_factory=list)
+    ignored_senders: list[str] = field(default_factory=list)
+    spam_keywords: list[str] = field(
+        default_factory=lambda: [
+            "unsubscribe",
+            "promo",
+            "sale",
+            "discount",
+            "newsletter",
+            "реклама",
+            "скидка",
+            "распродажа",
+        ]
+    )
+
+    def get_client_id(self) -> str:
+        return resolve_secret(self.client_id_env)
+
+    def get_client_secret(self) -> str:
+        return resolve_secret(self.client_secret_env)
+
+
+@dataclass(slots=True)
+class BrowserConfig:
+    enabled: bool = True
+    binary: str = "/usr/bin/firefox-esr"
+    display: str = ":10"
+    xauthority: str = ""
+    profile_dir: str = "./data/firefox-managed-profile"
+    novnc_url: str = "https://t3.example.com/tools/browser/vnc.html"
+    gemini_url: str = "https://gemini.google.com/"
+    idle_timeout_minutes: int = 30
+    warning_before_shutdown_minutes: int = 5
+    activity_check_interval_seconds: int = 30
+    disable_session_restore: bool = True
+    vnc_ports: list[int] = field(default_factory=lambda: [5910, 6080])
+
+
+@dataclass(slots=True)
+class T3ProjectEntry:
+    name: str
+    path: str
+
+
+@dataclass(slots=True)
+class T3CodeConfig:
+    enabled: bool = True
+    cli_binary: str = "/opt/t3code/t3-0.1.11-linux-x64/t3"
+    base_dir: str = ""
+    status_poll_interval_seconds: int = 0
+    notifications_enabled: bool = False
+    projects: list[T3ProjectEntry] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class AIProviderEndpoint:
+    base_url: str = ""
+    api_key_env: str = ""
+    api_key_file: str = ""
+
+    def get_api_key(self) -> str:
+        return resolve_secret(self.api_key_env, self.api_key_file)
+
+
+@dataclass(slots=True)
+class AIModelsConfig:
+    classify: str = ""
+    summarize: str = ""
+    chat: str = ""
+
+
+@dataclass(slots=True)
+class AIConfig:
+    enabled: bool = False
+    default_provider: str = "none"  # none | openai_compatible | gemini
+    fallback_providers: list[str] = field(default_factory=list)
+    max_concurrent_requests: int = 2
+    request_timeout_seconds: int = 25
+    max_context_chars: int = 12_000
+    daily_request_limit: int = 100
+    models: AIModelsConfig = field(default_factory=AIModelsConfig)
+    openai_compatible: AIProviderEndpoint = field(
+        default_factory=lambda: AIProviderEndpoint(
+            base_url="",
+            api_key_env="T3_COMPANION_OPENAI_API_KEY",
+        )
+    )
+    gemini: AIProviderEndpoint = field(
+        default_factory=lambda: AIProviderEndpoint(
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            api_key_env="T3_COMPANION_GEMINI_API_KEY",
+        )
+    )
+
+
+@dataclass(slots=True)
+class CompanionConfig:
+    app: AppConfig = field(default_factory=AppConfig)
+    telegram: TelegramConfig = field(default_factory=TelegramConfig)
+    notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
+    monitor: MonitorConfig = field(default_factory=MonitorConfig)
+    gmail: GmailConfig = field(default_factory=GmailConfig)
+    browser: BrowserConfig = field(default_factory=BrowserConfig)
+    t3_code: T3CodeConfig = field(default_factory=T3CodeConfig)
+    ai: AIConfig = field(default_factory=AIConfig)
+
+    def validate(self, *, require_secrets: bool = False) -> None:
+        """Validate all configuration invariants and security rules."""
+        if self.app.environment not in {"development", "production"}:
+            raise ConfigError("app.environment must be 'development' or 'production'")
+        try:
+            ZoneInfo(self.app.timezone)
+        except ZoneInfoNotFoundError as exc:
+            raise ConfigError(f"Invalid IANA timezone: {self.app.timezone!r}") from exc
+        if self.app.confirmation_ttl_seconds < 10 or self.app.confirmation_ttl_seconds > 3600:
+            raise ConfigError("app.confirmation_ttl_seconds must be between 10 and 3600")
+
+        if self.telegram.transport not in {"polling", "webhook", "dry_run"}:
+            raise ConfigError(
+                "telegram.transport must be one of 'polling', 'webhook', or 'dry_run'"
+            )
+        if not self.app.dry_run and self.telegram.transport != "dry_run":
+            if not self.telegram.allowed_user_ids:
+                raise ConfigError("telegram.allowed_user_ids must contain at least one user ID")
+            if any(not isinstance(uid, int) or uid <= 0 for uid in self.telegram.allowed_user_ids):
+                raise ConfigError("telegram.allowed_user_ids must contain positive integers only")
+        if not (1 <= self.telegram.poll_timeout_seconds <= 50):
+            raise ConfigError("telegram.poll_timeout_seconds must be in 1..50")
+        if self.telegram.request_timeout_seconds <= self.telegram.poll_timeout_seconds:
+            raise ConfigError(
+                "telegram.request_timeout_seconds must exceed telegram.poll_timeout_seconds"
+            )
+        if self.telegram.transport == "webhook":
+            if self.telegram.webhook_listen_host not in {"127.0.0.1", "::1", "localhost"}:
+                raise ConfigError(
+                    "telegram.webhook_listen_host must be loopback (127.0.0.1/::1); "
+                    "never bind webhook listener directly to public interfaces"
+                )
+            if not (1024 <= self.telegram.webhook_listen_port <= 65535):
+                raise ConfigError("telegram.webhook_listen_port must be in 1024..65535")
+            if not self.telegram.webhook_path.startswith("/"):
+                raise ConfigError("telegram.webhook_path must start with '/'")
+            if self.telegram.webhook_public_url:
+                parsed = urlparse(self.telegram.webhook_public_url)
+                if parsed.scheme != "https" or not parsed.netloc:
+                    raise ConfigError("telegram.webhook_public_url must be a valid https:// URL")
+                _validate_no_url_credentials(
+                    self.telegram.webhook_public_url, "telegram.webhook_public_url"
+                )
+            if require_secrets and not self.telegram.get_webhook_secret():
+                raise ConfigError(
+                    "Webhook transport requires webhook_secret_token_env or webhook_secret_token_file"
+                )
+
+        if require_secrets and not self.app.dry_run and self.telegram.transport != "dry_run":
+            if not self.telegram.get_bot_token():
+                raise ConfigError(
+                    f"Missing Telegram bot token (set {self.telegram.bot_token_env} "
+                    "or telegram.bot_token_file)"
+                )
+
+        _validate_hhmm(self.notifications.quiet_hours_start, "notifications.quiet_hours_start")
+        _validate_hhmm(self.notifications.quiet_hours_end, "notifications.quiet_hours_end")
+
+        if self.monitor.mem_recovery_mb_threshold <= self.monitor.mem_available_mb_threshold:
+            raise ConfigError(
+                "monitor.mem_recovery_mb_threshold must exceed mem_available_mb_threshold "
+                "for hysteresis"
+            )
+        if self.monitor.disk_recovery_percent_threshold >= self.monitor.disk_used_percent_threshold:
+            raise ConfigError(
+                "monitor.disk_recovery_percent_threshold must be lower than "
+                "disk_used_percent_threshold"
+            )
+        if self.monitor.cpu_recovery_percent_threshold >= self.monitor.cpu_percent_threshold:
+            raise ConfigError(
+                "monitor.cpu_recovery_percent_threshold must be lower than cpu_percent_threshold"
+            )
+        if self.monitor.hysteresis_samples < 1:
+            raise ConfigError("monitor.hysteresis_samples must be >= 1")
+
+        _validate_hhmm(self.gmail.daily_digest_time, "gmail.daily_digest_time")
+        for scope in self.gmail.scopes:
+            if "readonly" not in scope:
+                raise ConfigError(
+                    f"Gmail v1 enforces read-only scopes only; disallowed scope: {scope!r}"
+                )
+
+        _validate_no_url_credentials(self.browser.novnc_url, "browser.novnc_url")
+        _validate_no_url_credentials(self.browser.gemini_url, "browser.gemini_url")
+        if self.browser.idle_timeout_minutes < 1:
+            raise ConfigError("browser.idle_timeout_minutes must be >= 1")
+        if self.browser.warning_before_shutdown_minutes >= self.browser.idle_timeout_minutes:
+            raise ConfigError(
+                "browser.warning_before_shutdown_minutes must be smaller than idle_timeout_minutes"
+            )
+
+        if self.ai.default_provider not in {"none", "openai_compatible", "gemini"}:
+            raise ConfigError(
+                "ai.default_provider must be 'none', 'openai_compatible', or 'gemini'"
+            )
+        if self.ai.max_concurrent_requests < 1 or self.ai.daily_request_limit < 1:
+            raise ConfigError("AI concurrency and daily_request_limit must be >= 1")
+
+
+def _apply_section(target: Any, raw: dict[str, Any], section_name: str) -> None:
+    for key, value in raw.items():
+        if not hasattr(target, key):
+            raise ConfigError(f"Unknown config key '{section_name}.{key}'")
+        setattr(target, key, value)
+
+
+def load_config(path: str | Path, *, require_secrets: bool = False) -> CompanionConfig:
+    """Load and validate a CompanionConfig from a TOML file."""
+    cfg_path = Path(path).expanduser()
+    if not cfg_path.is_file():
+        raise ConfigError(f"Configuration file not found: {cfg_path}")
+    with cfg_path.open("rb") as fh:
+        raw = tomllib.load(fh)
+
+    config = CompanionConfig()
+    if "app" in raw:
+        _apply_section(config.app, raw["app"], "app")
+    if "telegram" in raw:
+        _apply_section(config.telegram, raw["telegram"], "telegram")
+    if "notifications" in raw:
+        _apply_section(config.notifications, raw["notifications"], "notifications")
+    if "monitor" in raw:
+        _apply_section(config.monitor, raw["monitor"], "monitor")
+    if "gmail" in raw:
+        _apply_section(config.gmail, raw["gmail"], "gmail")
+    if "browser" in raw:
+        _apply_section(config.browser, raw["browser"], "browser")
+
+    if "t3_code" in raw:
+        t3_raw = dict(raw["t3_code"])
+        raw_projects = t3_raw.pop("projects", [])
+        _apply_section(config.t3_code, t3_raw, "t3_code")
+        config.t3_code.projects = [
+            T3ProjectEntry(name=str(p["name"]), path=str(p["path"])) for p in raw_projects
+        ]
+
+    if "ai" in raw:
+        ai_raw = dict(raw["ai"])
+        models_raw = ai_raw.pop("models", {})
+        openai_raw = ai_raw.pop("openai_compatible", {})
+        gemini_raw = ai_raw.pop("gemini", {})
+        _apply_section(config.ai, ai_raw, "ai")
+        if models_raw:
+            _apply_section(config.ai.models, models_raw, "ai.models")
+        if openai_raw:
+            _apply_section(config.ai.openai_compatible, openai_raw, "ai.openai_compatible")
+        if gemini_raw:
+            _apply_section(config.ai.gemini, gemini_raw, "ai.gemini")
+
+    config.validate(require_secrets=require_secrets)
+    return config

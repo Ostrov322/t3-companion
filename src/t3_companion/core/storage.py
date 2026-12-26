@@ -1,0 +1,694 @@
+"""SQLite state storage with versioned migrations, FTS5 memory, dedup, and redacted audit log."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from t3_companion.logging_setup import GLOBAL_REDACTOR, redact_dict
+
+_MIGRATIONS: list[tuple[int, str]] = [
+    (
+        1,
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS kv_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS processed_updates (
+            update_id INTEGER PRIMARY KEY,
+            processed_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS memory_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            category TEXT NOT NULL DEFAULT 'preference',
+            content TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+            content,
+            category,
+            content='memory_entries',
+            content_rowid='id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS memory_entries_ai AFTER INSERT ON memory_entries BEGIN
+            INSERT INTO memory_fts(rowid, content, category) VALUES (new.id, new.content, new.category);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS memory_entries_ad AFTER DELETE ON memory_entries BEGIN
+            INSERT INTO memory_fts(memory_fts, rowid, content, category) VALUES('delete', old.id, old.content, old.category);
+        END;
+
+        CREATE TABLE IF NOT EXISTS scheduled_jobs (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            handler TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            next_run_at REAL NOT NULL,
+            interval_seconds INTEGER,
+            daily_hhmm TEXT,
+            timezone TEXT,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            max_retries INTEGER NOT NULL DEFAULT 3,
+            last_error TEXT,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL,
+            chat_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            due_at REAL NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS gmail_messages (
+            message_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            sender TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            category TEXT NOT NULL,
+            received_at REAL NOT NULL,
+            notified_at REAL,
+            snippet TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS gmail_rules (
+            sender_pattern TEXT PRIMARY KEY,
+            rule_type TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS alert_states (
+            alert_key TEXT PRIMARY KEY,
+            active INTEGER NOT NULL DEFAULT 0,
+            breach_count INTEGER NOT NULL DEFAULT 0,
+            last_notified_at REAL NOT NULL DEFAULT 0,
+            last_message TEXT NOT NULL DEFAULT '',
+            updated_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS t3_thread_snapshots (
+            thread_id TEXT PRIMARY KEY,
+            project_name TEXT NOT NULL,
+            title TEXT NOT NULL,
+            status TEXT NOT NULL,
+            link TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp REAL NOT NULL,
+            user_id INTEGER,
+            action TEXT NOT NULL,
+            permission TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            details_json TEXT NOT NULL
+        );
+        """,
+    ),
+]
+
+
+@dataclass(slots=True, frozen=True)
+class MemoryEntry:
+    id: int
+    category: str
+    content: str
+    created_at: float
+
+
+@dataclass(slots=True, frozen=True)
+class ScheduledJobRecord:
+    id: str
+    kind: str  # once | interval | daily
+    handler: str
+    payload: dict[str, Any]
+    next_run_at: float
+    interval_seconds: int | None
+    daily_hhmm: str | None
+    timezone: str | None
+    enabled: bool
+    retry_count: int
+    max_retries: int
+    last_error: str | None
+
+
+@dataclass(slots=True, frozen=True)
+class ReminderRecord:
+    id: int
+    job_id: str
+    chat_id: int
+    user_id: int
+    text: str
+    due_at: float
+    status: str
+
+
+class SQLiteStorage:
+    """Thread-safe SQLite wrapper with migrations and domain repositories."""
+
+    def __init__(self, db_path: str | Path, *, max_audit_entries: int = 5000) -> None:
+        self._path = str(db_path)
+        self._max_audit_entries = max_audit_entries
+        self._lock = threading.RLock()
+        if self._path != ":memory:":
+            Path(self._path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self._path, check_same_thread=False, timeout=15.0)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA foreign_keys = ON;")
+            if self._path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode = WAL;")
+                self._conn.execute("PRAGMA synchronous = NORMAL;")
+            self._apply_migrations()
+
+    def _apply_migrations(self) -> None:
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations ("
+            "version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)"
+        )
+        applied = {
+            int(row["version"])
+            for row in self._conn.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+        for version, sql in _MIGRATIONS:
+            if version in applied:
+                continue
+            self._conn.executescript(sql)
+            self._conn.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                (version, time.time()),
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def backup_to(self, target_path: str | Path) -> Path:
+        """Perform an online SQLite backup to target_path."""
+        dst = Path(target_path).expanduser()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            dst_conn = sqlite3.connect(str(dst))
+            try:
+                self._conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+        return dst
+
+    # --- KV Settings ---
+
+    def get_setting(self, key: str, default: str | None = None) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM kv_settings WHERE key = ?", (key,)
+            ).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO kv_settings(key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (key, value, time.time()),
+            )
+            self._conn.commit()
+
+    def all_settings(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT key, value FROM kv_settings ORDER BY key").fetchall()
+            return {str(r["key"]): str(r["value"]) for r in rows}
+
+    # --- Update Deduplication ---
+
+    def mark_update_processed(self, update_id: int) -> bool:
+        """Return True if update_id is new and marked processed; False if duplicate."""
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO processed_updates(update_id, processed_at) VALUES (?, ?)",
+                (update_id, time.time()),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    def get_last_update_id(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT MAX(update_id) AS m FROM processed_updates").fetchone()
+            return int(row["m"]) if row and row["m"] is not None else 0
+
+    def prune_processed_updates(self, keep_latest: int = 5000) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM processed_updates WHERE update_id NOT IN ("
+                "SELECT update_id FROM processed_updates ORDER BY update_id DESC LIMIT ?)",
+                (keep_latest,),
+            )
+            self._conn.commit()
+            return cur.rowcount
+
+    # --- Explicit User Memory (SQLite + FTS5) ---
+
+    def add_memory(self, content: str, category: str = "preference") -> MemoryEntry:
+        now = time.time()
+        safe_content = GLOBAL_REDACTOR.redact(content.strip())
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO memory_entries(category, content, created_at) VALUES (?, ?, ?)",
+                (category.strip() or "preference", safe_content, now),
+            )
+            self._conn.commit()
+            return MemoryEntry(
+                id=int(cur.lastrowid or 0),
+                category=category.strip() or "preference",
+                content=safe_content,
+                created_at=now,
+            )
+
+    def list_memories(self, limit: int = 50) -> list[MemoryEntry]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, category, content, created_at FROM memory_entries "
+                "ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [
+                MemoryEntry(
+                    id=int(r["id"]),
+                    category=str(r["category"]),
+                    content=str(r["content"]),
+                    created_at=float(r["created_at"]),
+                )
+                for r in rows
+            ]
+
+    def search_memories(self, query: str, limit: int = 20) -> list[MemoryEntry]:
+        cleaned = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in query).strip()
+        if not cleaned:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT m.id, m.category, m.content, m.created_at "
+                "FROM memory_fts f JOIN memory_entries m ON m.id = f.rowid "
+                "WHERE memory_fts MATCH ? ORDER BY rank LIMIT ?",
+                (cleaned, limit),
+            ).fetchall()
+            return [
+                MemoryEntry(
+                    id=int(r["id"]),
+                    category=str(r["category"]),
+                    content=str(r["content"]),
+                    created_at=float(r["created_at"]),
+                )
+                for r in rows
+            ]
+
+    def delete_memory(self, entry_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM memory_entries WHERE id = ?", (entry_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def clear_memories(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM memory_entries")
+            self._conn.commit()
+            return cur.rowcount
+
+    def export_user_data(self) -> dict[str, Any]:
+        """Export non-secret user settings, memories, and mail rules."""
+        return {
+            "settings": self.all_settings(),
+            "memories": [
+                {
+                    "id": m.id,
+                    "category": m.category,
+                    "content": m.content,
+                    "created_at": m.created_at,
+                }
+                for m in self.list_memories(limit=500)
+            ],
+            "gmail_rules": self.list_gmail_rules(),
+        }
+
+    # --- Scheduled Jobs ---
+
+    def upsert_job(self, job: ScheduledJobRecord) -> None:
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO scheduled_jobs(
+                    id, kind, handler, payload_json, next_run_at, interval_seconds,
+                    daily_hhmm, timezone, enabled, retry_count, max_retries, last_error,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    kind=excluded.kind,
+                    handler=excluded.handler,
+                    payload_json=excluded.payload_json,
+                    next_run_at=excluded.next_run_at,
+                    interval_seconds=excluded.interval_seconds,
+                    daily_hhmm=excluded.daily_hhmm,
+                    timezone=excluded.timezone,
+                    enabled=excluded.enabled,
+                    retry_count=excluded.retry_count,
+                    max_retries=excluded.max_retries,
+                    last_error=excluded.last_error,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    job.id,
+                    job.kind,
+                    job.handler,
+                    json.dumps(job.payload, ensure_ascii=False),
+                    job.next_run_at,
+                    job.interval_seconds,
+                    job.daily_hhmm,
+                    job.timezone,
+                    1 if job.enabled else 0,
+                    job.retry_count,
+                    job.max_retries,
+                    job.last_error,
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+
+    def list_jobs(self, *, enabled_only: bool = True) -> list[ScheduledJobRecord]:
+        sql = "SELECT * FROM scheduled_jobs"
+        if enabled_only:
+            sql += " WHERE enabled = 1"
+        sql += " ORDER BY next_run_at ASC"
+        with self._lock:
+            rows = self._conn.execute(sql).fetchall()
+            return [self._row_to_job(r) for r in rows]
+
+    def get_job(self, job_id: str) -> ScheduledJobRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM scheduled_jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            return self._row_to_job(row) if row else None
+
+    def delete_job(self, job_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM scheduled_jobs WHERE id = ?", (job_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _row_to_job(r: sqlite3.Row) -> ScheduledJobRecord:
+        return ScheduledJobRecord(
+            id=str(r["id"]),
+            kind=str(r["kind"]),
+            handler=str(r["handler"]),
+            payload=json.loads(str(r["payload_json"])),
+            next_run_at=float(r["next_run_at"]),
+            interval_seconds=int(r["interval_seconds"]) if r["interval_seconds"] is not None else None,
+            daily_hhmm=str(r["daily_hhmm"]) if r["daily_hhmm"] is not None else None,
+            timezone=str(r["timezone"]) if r["timezone"] is not None else None,
+            enabled=bool(r["enabled"]),
+            retry_count=int(r["retry_count"]),
+            max_retries=int(r["max_retries"]),
+            last_error=str(r["last_error"]) if r["last_error"] is not None else None,
+        )
+
+    # --- Reminders ---
+
+    def add_reminder(
+        self, job_id: str, chat_id: int, user_id: int, text: str, due_at: float
+    ) -> ReminderRecord:
+        now = time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO reminders(job_id, chat_id, user_id, text, due_at, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                (job_id, chat_id, user_id, text, due_at, now),
+            )
+            self._conn.commit()
+            return ReminderRecord(
+                id=int(cur.lastrowid or 0),
+                job_id=job_id,
+                chat_id=chat_id,
+                user_id=user_id,
+                text=text,
+                due_at=due_at,
+                status="pending",
+            )
+
+    def list_reminders(self, status: str = "pending") -> list[ReminderRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, job_id, chat_id, user_id, text, due_at, status "
+                "FROM reminders WHERE status = ? ORDER BY due_at ASC",
+                (status,),
+            ).fetchall()
+            return [
+                ReminderRecord(
+                    id=int(r["id"]),
+                    job_id=str(r["job_id"]),
+                    chat_id=int(r["chat_id"]),
+                    user_id=int(r["user_id"]),
+                    text=str(r["text"]),
+                    due_at=float(r["due_at"]),
+                    status=str(r["status"]),
+                )
+                for r in rows
+            ]
+
+    def update_reminder_status(self, reminder_id: int, status: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE reminders SET status = ? WHERE id = ?", (status, reminder_id)
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def get_reminder(self, reminder_id: int) -> ReminderRecord | None:
+        with self._lock:
+            r = self._conn.execute(
+                "SELECT id, job_id, chat_id, user_id, text, due_at, status "
+                "FROM reminders WHERE id = ?",
+                (reminder_id,),
+            ).fetchone()
+            if not r:
+                return None
+            return ReminderRecord(
+                id=int(r["id"]),
+                job_id=str(r["job_id"]),
+                chat_id=int(r["chat_id"]),
+                user_id=int(r["user_id"]),
+                text=str(r["text"]),
+                due_at=float(r["due_at"]),
+                status=str(r["status"]),
+            )
+
+    # --- Gmail State & Sender Rules ---
+
+    def is_gmail_message_seen(self, message_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM gmail_messages WHERE message_id = ?", (message_id,)
+            ).fetchone()
+            return row is not None
+
+    def record_gmail_message(
+        self,
+        *,
+        message_id: str,
+        thread_id: str,
+        sender: str,
+        subject: str,
+        category: str,
+        received_at: float,
+        snippet: str = "",
+        notified: bool = False,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO gmail_messages(
+                    message_id, thread_id, sender, subject, category,
+                    received_at, notified_at, snippet
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(message_id) DO UPDATE SET
+                    category=excluded.category,
+                    notified_at=COALESCE(gmail_messages.notified_at, excluded.notified_at)
+                """,
+                (
+                    message_id,
+                    thread_id,
+                    sender,
+                    subject,
+                    category,
+                    received_at,
+                    time.time() if notified else None,
+                    snippet[:400],
+                ),
+            )
+            self._conn.commit()
+
+    def get_gmail_message(self, message_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM gmail_messages WHERE message_id = ?", (message_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def set_gmail_rule(self, sender_pattern: str, rule_type: str) -> None:
+        """Store sender rule ('priority' or 'ignore')."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO gmail_rules(sender_pattern, rule_type, created_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(sender_pattern) DO UPDATE SET rule_type=excluded.rule_type",
+                (sender_pattern.lower().strip(), rule_type, time.time()),
+            )
+            self._conn.commit()
+
+    def list_gmail_rules(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT sender_pattern, rule_type FROM gmail_rules ORDER BY sender_pattern"
+            ).fetchall()
+            return {str(r["sender_pattern"]): str(r["rule_type"]) for r in rows}
+
+    # --- Alert States ---
+
+    def get_alert_state(self, alert_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM alert_states WHERE alert_key = ?", (alert_key,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def save_alert_state(
+        self,
+        *,
+        alert_key: str,
+        active: bool,
+        breach_count: int,
+        last_notified_at: float,
+        last_message: str,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO alert_states(
+                    alert_key, active, breach_count, last_notified_at, last_message, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(alert_key) DO UPDATE SET
+                    active=excluded.active,
+                    breach_count=excluded.breach_count,
+                    last_notified_at=excluded.last_notified_at,
+                    last_message=excluded.last_message,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    alert_key,
+                    1 if active else 0,
+                    breach_count,
+                    last_notified_at,
+                    last_message,
+                    time.time(),
+                ),
+            )
+            self._conn.commit()
+
+    # --- T3 Code Thread Snapshots ---
+
+    def get_t3_snapshots(self) -> dict[str, dict[str, str]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM t3_thread_snapshots").fetchall()
+            return {str(r["thread_id"]): {k: str(r[k]) for k in r.keys()} for r in rows}
+
+    def save_t3_snapshot(
+        self,
+        *,
+        thread_id: str,
+        project_name: str,
+        title: str,
+        status: str,
+        link: str,
+        updated_at: str,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO t3_thread_snapshots(
+                    thread_id, project_name, title, status, link, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                    project_name=excluded.project_name,
+                    title=excluded.title,
+                    status=excluded.status,
+                    link=excluded.link,
+                    updated_at=excluded.updated_at
+                """,
+                (thread_id, project_name, title, status, link, updated_at),
+            )
+            self._conn.commit()
+
+    # --- Audit Log (Bounded & Secret-Redacted) ---
+
+    def record_audit(
+        self,
+        *,
+        user_id: int | None,
+        action: str,
+        permission: str,
+        outcome: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        safe_details = redact_dict(details or {})
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO audit_log(timestamp, user_id, action, permission, outcome, details_json) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    time.time(),
+                    user_id,
+                    GLOBAL_REDACTOR.redact(action),
+                    permission,
+                    outcome,
+                    json.dumps(safe_details, ensure_ascii=False),
+                ),
+            )
+            self._conn.execute(
+                "DELETE FROM audit_log WHERE id NOT IN ("
+                "SELECT id FROM audit_log ORDER BY id DESC LIMIT ?)",
+                (self._max_audit_entries,),
+            )
+            self._conn.commit()
+
+    def recent_audit(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, timestamp, user_id, action, permission, outcome, details_json "
+                "FROM audit_log ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
