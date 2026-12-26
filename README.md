@@ -10,7 +10,7 @@
 
 - **Deterministic first, AI optional:** Host monitoring, reminders, rule-based Gmail triage, Browser on Demand, and T3 Code read-only status work 100% offline from any LLM — zero tokens burned on routine commands.
 - **Zero third-party runtime dependencies:** Built purely on the Python 3.13 standard library (`asyncio`, `sqlite3` + FTS5, `tomllib`, `zoneinfo`, `urllib`, `ctypes`, `hmac`). Minimal supply-chain surface, instant startup, tiny memory footprint.
-- **Reuses your existing VPS stack:** Integrates cleanly with `t3-vps-tools` (existing authenticated noVNC) and the official `t3` CLI without duplicating services or opening public ports.
+- **Reuses your existing VPS stack:** Integrates cleanly with [t3-vps-tools](https://github.com/Ostrov322/t3-vps-tools) (existing authenticated noVNC) and the official `t3` CLI without duplicating services or opening public ports.
 - **Security by construction:** 4-tier permission model (`READ` / `ACTION` / `CONFIRM` / `DENY`), Telegram User ID allowlist, private chats only, single-use cryptographic confirmation buttons, automatic secret/OTP redaction, and prompt-injection isolation.
 
 ---
