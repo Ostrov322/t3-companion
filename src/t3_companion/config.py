@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -246,6 +247,36 @@ class AIConfig:
     )
 
 
+_X_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+
+
+@dataclass(slots=True)
+class NewsFeedEntry:
+    name: str
+    url: str
+
+
+@dataclass(slots=True)
+class NewsConfig:
+    enabled: bool = False
+    daily_digest_enabled: bool = False
+    daily_digest_time: str = "09:30"
+    max_items_per_digest: int = 12
+    rss_feeds: list[NewsFeedEntry] = field(default_factory=list)
+    x_api_enabled: bool = False
+    x_bearer_token_env: str = "T3_COMPANION_X_BEARER_TOKEN"
+    x_bearer_token_file: str = ""
+    x_api_base_url: str = "https://api.x.com/2"
+    x_handles: list[str] = field(default_factory=list)
+    x_exclude_replies: bool = True
+    x_exclude_retweets: bool = True
+    x_max_posts_per_day: int = 25
+    x_max_results_per_user: int = 5
+
+    def get_x_bearer_token(self) -> str:
+        return resolve_secret(self.x_bearer_token_env, self.x_bearer_token_file)
+
+
 @dataclass(slots=True)
 class CompanionConfig:
     app: AppConfig = field(default_factory=AppConfig)
@@ -255,6 +286,7 @@ class CompanionConfig:
     gmail: GmailConfig = field(default_factory=GmailConfig)
     browser: BrowserConfig = field(default_factory=BrowserConfig)
     t3_code: T3CodeConfig = field(default_factory=T3CodeConfig)
+    news: NewsConfig = field(default_factory=NewsConfig)
     ai: AIConfig = field(default_factory=AIConfig)
 
     def validate(self, *, require_secrets: bool = False) -> None:
@@ -352,6 +384,22 @@ class CompanionConfig:
                 "browser.warning_before_shutdown_minutes must be smaller than idle_timeout_minutes"
             )
 
+        _validate_hhmm(self.news.daily_digest_time, "news.daily_digest_time")
+        if not (1 <= self.news.max_items_per_digest <= 50):
+            raise ConfigError("news.max_items_per_digest must be in 1..50")
+        for feed in self.news.rss_feeds:
+            _validate_no_url_credentials(feed.url, f"news.rss_feeds[{feed.name}]")
+        if self.news.x_api_base_url:
+            _validate_no_url_credentials(self.news.x_api_base_url, "news.x_api_base_url")
+        if not (1 <= self.news.x_max_posts_per_day <= 200):
+            raise ConfigError("news.x_max_posts_per_day must be in 1..200")
+        if not (5 <= self.news.x_max_results_per_user <= 50):
+            raise ConfigError("news.x_max_results_per_user must be in 5..50 (X API minimum is 5)")
+        for handle in self.news.x_handles:
+            cleaned = handle.lstrip("@")
+            if not _X_HANDLE_RE.match(cleaned):
+                raise ConfigError(f"Invalid X handle in news.x_handles: {handle!r}")
+
         if self.ai.default_provider not in {"none", "openai_compatible", "gemini"}:
             raise ConfigError(
                 "ai.default_provider must be 'none', 'openai_compatible', or 'gemini'"
@@ -396,6 +444,15 @@ def load_config(path: str | Path, *, require_secrets: bool = False) -> Companion
         config.t3_code.projects = [
             T3ProjectEntry(name=str(p["name"]), path=str(p["path"])) for p in raw_projects
         ]
+
+    if "news" in raw:
+        news_raw = dict(raw["news"])
+        raw_feeds = news_raw.pop("rss_feeds", [])
+        _apply_section(config.news, news_raw, "news")
+        config.news.rss_feeds = [
+            NewsFeedEntry(name=str(f["name"]), url=str(f["url"])) for f in raw_feeds
+        ]
+        config.news.x_handles = [str(h).lstrip("@").strip() for h in config.news.x_handles]
 
     if "ai" in raw:
         ai_raw = dict(raw["ai"])

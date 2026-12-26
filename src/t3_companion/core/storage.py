@@ -128,6 +128,30 @@ _MIGRATIONS: list[tuple[int, str]] = [
         );
         """,
     ),
+    (
+        2,
+        """
+        CREATE TABLE IF NOT EXISTS news_seen_items (
+            item_id TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            title TEXT NOT NULL,
+            url TEXT NOT NULL,
+            seen_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS x_user_cache (
+            handle TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            last_tweet_id TEXT,
+            updated_at REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS x_daily_usage (
+            day_utc TEXT PRIMARY KEY,
+            posts_read INTEGER NOT NULL DEFAULT 0
+        );
+        """,
+    ),
 ]
 
 
@@ -651,6 +675,76 @@ class SQLiteStorage:
                 (thread_id, project_name, title, status, link, updated_at),
             )
             self._conn.commit()
+
+    # --- News Deduplication & Official X API v2 Cache/Budget ---
+
+    def is_news_item_seen(self, item_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM news_seen_items WHERE item_id = ?", (item_id,)
+            ).fetchone()
+            return row is not None
+
+    def record_news_item(self, *, item_id: str, source: str, title: str, url: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO news_seen_items(item_id, source, title, url, seen_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (item_id, source, title[:300], url, time.time()),
+            )
+            self._conn.commit()
+
+    def get_x_user_cache(self, handle: str) -> dict[str, str | None] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT handle, user_id, last_tweet_id FROM x_user_cache WHERE handle = ?",
+                (handle.lower().lstrip("@"),),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "handle": str(row["handle"]),
+                "user_id": str(row["user_id"]),
+                "last_tweet_id": str(row["last_tweet_id"]) if row["last_tweet_id"] else None,
+            }
+
+    def save_x_user_cache(
+        self, *, handle: str, user_id: str, last_tweet_id: str | None = None
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO x_user_cache(handle, user_id, last_tweet_id, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(handle) DO UPDATE SET
+                    user_id=excluded.user_id,
+                    last_tweet_id=COALESCE(excluded.last_tweet_id, x_user_cache.last_tweet_id),
+                    updated_at=excluded.updated_at
+                """,
+                (handle.lower().lstrip("@"), user_id, last_tweet_id, time.time()),
+            )
+            self._conn.commit()
+
+    def get_x_daily_posts_read(self, day_utc: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT posts_read FROM x_daily_usage WHERE day_utc = ?", (day_utc,)
+            ).fetchone()
+            return int(row["posts_read"]) if row else 0
+
+    def increment_x_daily_posts_read(self, day_utc: str, delta: int) -> int:
+        if delta <= 0:
+            return self.get_x_daily_posts_read(day_utc)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO x_daily_usage(day_utc, posts_read) VALUES (?, ?)
+                ON CONFLICT(day_utc) DO UPDATE SET posts_read = x_daily_usage.posts_read + excluded.posts_read
+                """,
+                (day_utc, delta),
+            )
+            self._conn.commit()
+            return self.get_x_daily_posts_read(day_utc)
 
     # --- Audit Log (Bounded & Secret-Redacted) ---
 

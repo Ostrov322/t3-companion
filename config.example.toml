@@ -105,6 +105,41 @@ notifications_enabled = false          # Opt-in proactive completion/error/waiti
 name = "my-workspace"
 path = "/path/to/your/workspace"
 
+[news]
+enabled = false                        # Opt-in AI news digest (/news)
+daily_digest_enabled = false           # Opt-in daily scheduled news summary
+daily_digest_time = "09:30"            # Local time in app.timezone
+max_items_per_digest = 12
+
+# Optional Official X API v2 (pay-per-use credits, ~$0.005 per post read)
+# Disabled by default; requires an official Bearer Token from developer.x.com
+x_api_enabled = false
+x_bearer_token_env = "T3_COMPANION_X_BEARER_TOKEN"
+x_bearer_token_file = ""
+x_api_base_url = "https://api.x.com/2"
+x_handles = ["OpenAI", "AnthropicAI", "xai", "sama", "elonmusk"]
+x_exclude_replies = true               # Recommended: avoid paying for reply threads
+x_exclude_retweets = true              # Recommended: original announcements only
+x_max_posts_per_day = 25               # Hard daily cap (25 posts * $0.005 = max $0.125/day)
+x_max_results_per_user = 5             # X API v2 minimum is 5
+
+# Free official RSS / Atom / YouTube RSS feeds (works with x_api_enabled = false)
+[[news.rss_feeds]]
+name = "OpenAI News"
+url = "https://openai.com/news/rss.xml"
+
+[[news.rss_feeds]]
+name = "Google DeepMind"
+url = "https://deepmind.google/blog/rss.xml"
+
+[[news.rss_feeds]]
+name = "Hugging Face"
+url = "https://huggingface.co/blog/feed.xml"
+
+[[news.rss_feeds]]
+name = "Simon Willison"
+url = "https://simonwillison.net/atom/everything/"
+
 [ai]
 enabled = false                        # Strictly opt-in; core works 100% without AI
 default_provider = "none"              # "none" | "openai_compatible" | "gemini"

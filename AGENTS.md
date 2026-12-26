@@ -40,6 +40,7 @@ src/t3_companion/
 │   ├── gmail_client.py      # Official Gmail REST API + OAuth2 (gmail.readonly) + OTP scrubber
 │   ├── browser_runtime.py   # Managed Firefox-on-Demand, lockfile check, X11 MIT-SCREEN-SAVER + /proc/net/tcp
 │   ├── t3_code.py           # Official T3 Code CLI read-only wrapper (JSON)
+│   ├── news_clients.py      # Official RSS/Atom/YouTube reader + Official X API v2 client with daily cost cap
 │   └── ai_router.py         # OpenAI-compatible & Gemini adapters, fallback, tool guard, injection framing
 └── skills/
     ├── core_skill.py        # /start /help /health /settings /memory /cancel
@@ -47,7 +48,8 @@ src/t3_companion/
     ├── reminders.py         # /remind /tasks
     ├── gmail_skill.py       # /mail /digest /unread + daily digest + inline triage
     ├── browser_skill.py     # /browser /gemini /stopbrowser + inactivity watcher
-    └── t3_code_skill.py     # /projects /threads /agents + status transition alerts
+    ├── t3_code_skill.py     # /projects /threads /agents + status transition alerts
+    └── news_skill.py        # /news [all|rss|x] + opt-in daily AI news digest
 ```
 
 ---

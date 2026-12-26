@@ -67,6 +67,7 @@ Measured on Debian 13 (Linux 6.12, Python 3.13.5, 4 vCPU, 8 GiB RAM) via `PYTHON
 | `/projects` | `READ` | Configured T3 Code projects & CLI status |
 | `/threads` | `READ` | Recent T3 Code threads with clickable links |
 | `/agents` | `READ` | Running, waiting, and recently finished T3 Code agents |
+| `/news [all\|rss\|x]` | `READ` | Opt-in AI news digest from official RSS/Atom/YouTube feeds and optional Official X API v2 (with hard daily post-read cost cap) |
 | `/remind <when> <text>` | `ACTION` | Persistent one-shot reminder (`30m`, `3d`, `tomorrow 10:00`, `YYYY-MM-DD HH:MM`) |
 | `/tasks` | `READ` | Active reminders and background schedules with cancel buttons |
 | `/settings` | `ACTION` | Timezone, quiet hours, memory toggle, non-secret JSON export |

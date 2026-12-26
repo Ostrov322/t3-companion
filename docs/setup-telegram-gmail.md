@@ -86,7 +86,32 @@ chmod 600 secrets.env
 
 ---
 
-## 4. Production Deployment (`systemd`), Update, Rollback & Uninstall
+## 4. Optional: AI News Digest (RSS + Official X API v2 Pay-Per-Use)
+
+The `news` module (`/news`) is **disabled by default** (`news.enabled = false`).
+
+- **Free mode (`$0/mo`):** Set `news.enabled = true` and configure any official RSS/Atom/YouTube feeds under `[[news.rss_feeds]]` (e.g., OpenAI News, Google DeepMind, Hugging Face, YouTube channel feeds `https://www.youtube.com/feeds/videos.xml?channel_id=...`).
+- **Optional Official X API v2 mode (pay-per-use):**
+  1. Create an app in the [X Developer Console](https://developer.x.com/), purchase pay-per-use credits ($0.005 per post read), and copy your **Bearer Token**.
+  2. Save the Bearer Token in `secrets/x_bearer_token` (`chmod 600`) or `T3_COMPANION_X_BEARER_TOKEN` in `secrets.env`.
+  3. In `config.toml`:
+     ```toml
+     [news]
+     enabled = true
+     daily_digest_enabled = true
+     daily_digest_time = "09:30"
+     x_api_enabled = true
+     x_bearer_token_file = "/path/to/secrets/x_bearer_token"
+     x_handles = ["OpenAI", "AnthropicAI", "xai", "sama", "elonmusk"]
+     x_exclude_replies = true
+     x_exclude_retweets = true
+     x_max_posts_per_day = 25   # Hard cost cap: max 25 * $0.005 = $0.125/day (~$3.75/mo)
+     ```
+  4. `T3 Companion` permanently caches `handle -> user_id` and `since_id` in SQLite and enforces `x_max_posts_per_day` before every timeline call.
+
+---
+
+## 5. Production Deployment (`systemd`), Update, Rollback & Uninstall
 
 ### Deploy
 ```bash

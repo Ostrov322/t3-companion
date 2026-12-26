@@ -28,12 +28,14 @@ from t3_companion.core.types import (
 from t3_companion.integrations.ai_router import AIRouter
 from t3_companion.integrations.browser_runtime import BrowserRuntimeProtocol
 from t3_companion.integrations.gmail_client import GmailClientProtocol
+from t3_companion.integrations.news_clients import RSSClientProtocol, XAPIClientProtocol
 from t3_companion.integrations.system_metrics import SystemMetricsProvider
 from t3_companion.integrations.t3_code import T3CodeAdapterProtocol
 from t3_companion.skills import (
     BrowserSkill,
     CoreSkill,
     GmailSkill,
+    NewsSkill,
     RemindersSkill,
     ServerMonitorSkill,
     T3CodeSkill,
@@ -48,7 +50,7 @@ logger = logging.getLogger(__name__)
 
 # Commands that benefit from an interim progress message edited with the final result.
 _PROGRESS_COMMANDS: frozenset[str] = frozenset(
-    {"mail", "digest", "unread", "threads", "agents", "processes"}
+    {"mail", "digest", "unread", "threads", "agents", "processes", "news"}
 )
 
 
@@ -403,6 +405,8 @@ def build_default_registry(
     gmail_client: GmailClientProtocol | None = None,
     browser_runtime: BrowserRuntimeProtocol | None = None,
     t3_adapter: T3CodeAdapterProtocol | None = None,
+    rss_client: RSSClientProtocol | None = None,
+    x_client: XAPIClientProtocol | None = None,
     ai_router: AIRouter | None = None,
 ) -> SkillRegistry:
     """Register all standard T3 Companion skills."""
@@ -413,6 +417,7 @@ def build_default_registry(
     registry.register(GmailSkill(client=gmail_client, ai_router=ai_router))
     registry.register(BrowserSkill(browser_runtime=browser_runtime))
     registry.register(T3CodeSkill(adapter=t3_adapter))
+    registry.register(NewsSkill(rss_client=rss_client, x_client=x_client))
     return registry
 
 
@@ -424,6 +429,8 @@ def build_engine_from_config(
     gmail_client: GmailClientProtocol | None = None,
     browser_runtime: BrowserRuntimeProtocol | None = None,
     t3_adapter: T3CodeAdapterProtocol | None = None,
+    rss_client: RSSClientProtocol | None = None,
+    x_client: XAPIClientProtocol | None = None,
     ai_router: AIRouter | None = None,
 ) -> CompanionEngine:
     """Construct a complete CompanionEngine wired to the configured transport."""
@@ -437,6 +444,8 @@ def build_engine_from_config(
         gmail_client=gmail_client,
         browser_runtime=browser_runtime,
         t3_adapter=t3_adapter,
+        rss_client=rss_client,
+        x_client=x_client,
         ai_router=router,
     )
 
