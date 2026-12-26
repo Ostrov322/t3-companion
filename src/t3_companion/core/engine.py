@@ -1,4 +1,4 @@
-"""Main CompanionEngine orchestrating transport, auth, dedup, permissions, skills, and AI Router."""
+"""Main CompanionEngine orchestrating multi-channel transports (Telegram + Discord), auth, permissions, skills, and AI Router."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import shlex
 
 from t3_companion.config import CompanionConfig
 from t3_companion.core.event_bus import EventBus
+from t3_companion.core.i18n import Lang, resolve_lang, tr
 from t3_companion.core.notifications import NotificationManager
 from t3_companion.core.permissions import PermissionErrorDenied, PermissionManager
 from t3_companion.core.scheduler import Scheduler
@@ -41,6 +42,8 @@ from t3_companion.skills import (
     T3CodeSkill,
 )
 from t3_companion.transport.base import BotClient, TelegramTransport
+from t3_companion.transport.discord_api import DiscordAPIClient
+from t3_companion.transport.discord_gateway import DiscordGatewayTransport
 from t3_companion.transport.dry_run import DryRunBotClient, DryRunTransport
 from t3_companion.transport.polling import LongPollingTransport
 from t3_companion.transport.telegram_api import TelegramAPIClient
@@ -55,7 +58,7 @@ _PROGRESS_COMMANDS: frozenset[str] = frozenset(
 
 
 class CompanionEngine:
-    """Single-process assistant core with strict authorization and deterministic-first routing."""
+    """Single-process assistant core with multi-channel support and deterministic-first routing."""
 
     def __init__(
         self,
@@ -66,11 +69,20 @@ class CompanionEngine:
         transport: TelegramTransport,
         registry: SkillRegistry,
         ai_router: AIRouter | None = None,
+        extra_channels: dict[str, tuple[BotClient, TelegramTransport]] | None = None,
+        primary_channel: str = "telegram",
     ) -> None:
         self.config = config
         self.storage = storage
         self.bot_client = bot_client
         self.transport = transport
+        self.primary_channel = primary_channel
+        self.channels: dict[str, tuple[BotClient, TelegramTransport]] = {
+            primary_channel: (bot_client, transport)
+        }
+        if extra_channels:
+            self.channels.update(extra_channels)
+
         self.registry = registry
         self.ai_router = ai_router or AIRouter(config.ai)
 
@@ -80,12 +92,17 @@ class CompanionEngine:
         )
         self.event_bus = EventBus()
         self.scheduler = Scheduler(storage)
+        default_chats = (
+            list(config.telegram.allowed_user_ids)
+            if config.telegram.enabled
+            else list(config.discord.allowed_user_ids)
+        )
         self.notifications = NotificationManager(
             config=config.notifications,
             timezone=config.app.tz,
             storage=storage,
             deliver=self._deliver_notification,
-            default_chat_ids=list(config.telegram.allowed_user_ids),
+            default_chat_ids=default_chats,
         )
         self.runtime = SkillRuntime(
             config=config,
@@ -98,20 +115,51 @@ class CompanionEngine:
         )
         self._started = False
 
+    def _lang(self) -> Lang:
+        return resolve_lang(self.storage, self.config)
+
+    def _client_for(self, channel: str) -> BotClient:
+        entry = self.channels.get(channel)
+        return entry[0] if entry else self.bot_client
+
     async def _deliver_notification(self, chat_id: int, message: OutgoingMessage) -> None:
-        await self.bot_client.send_message(chat_id, message)
+        # Deliver to Telegram if active and chat_id is a Telegram user/chat
+        if "telegram" in self.channels and (
+            chat_id in self.config.telegram.allowed_user_ids or self.config.app.dry_run
+        ):
+            await self.channels["telegram"][0].send_message(chat_id, message)
+
+        # Also mirror proactive notifications to Discord if enabled
+        if "discord" in self.channels and self.config.discord.enabled:
+            d_client = self.channels["discord"][0]
+            target_ch = self.config.discord.notify_channel_id
+            if target_ch > 0:
+                await d_client.send_message(target_ch, message)
+            elif isinstance(d_client, DiscordAPIClient):
+                for uid in self.config.discord.allowed_user_ids:
+                    try:
+                        dm_id = await d_client.open_dm_channel(uid)
+                        await d_client.send_message(dm_id, message)
+                    except Exception as exc:
+                        logger.warning("Failed to DM Discord user %s: %s", uid, exc)
+            else:
+                for uid in self.config.discord.allowed_user_ids:
+                    await d_client.send_message(uid, message)
 
     async def start(self) -> None:
         if self._started:
             return
         await self.registry.setup_all(self.runtime)
         await self.scheduler.start()
-        await self.transport.start(self.handle_update)
+        for name, (_, tr_inst) in self.channels.items():
+            await tr_inst.start(self.handle_update)
+            logger.info("Started transport channel: %s", name)
         self._started = True
         logger.info(
-            "T3 Companion started (env=%s, transport=%s, skills=%d)",
+            "T3 Companion started (env=%s, channels=%s, lang=%s, skills=%d)",
             self.config.app.environment,
-            self.config.telegram.transport,
+            ",".join(self.channels.keys()),
+            self._lang(),
             len(self.registry.all_skills()),
         )
 
@@ -119,13 +167,31 @@ class CompanionEngine:
         if not self._started:
             return
         self._started = False
-        await self.transport.stop()
+        for _, tr_inst in reversed(list(self.channels.values())):
+            await tr_inst.stop()
         await self.scheduler.stop()
         await self.registry.shutdown_all()
         self.storage.prune_processed_updates()
         logger.info("T3 Companion stopped gracefully.")
 
-    def _is_authorized(self, user_id: int, chat_type: str) -> bool:
+    def _is_authorized(
+        self,
+        channel: str,
+        user_id: int,
+        chat_type: str,
+        guild_id: int | None = None,
+    ) -> bool:
+        if channel == "discord":
+            allowed_users = self.config.discord.allowed_user_ids
+            if not allowed_users and self.config.app.dry_run:
+                return True
+            if user_id not in allowed_users:
+                return False
+            if guild_id is not None:
+                return guild_id in self.config.discord.allowed_guild_ids
+            return True
+
+        # Default: Telegram authorization policy
         if self.config.telegram.private_chats_only and chat_type != "private":
             return False
         allowed = self.config.telegram.allowed_user_ids
@@ -134,27 +200,28 @@ class CompanionEngine:
         return user_id in allowed
 
     async def handle_update(self, update: IncomingUpdate) -> None:
-        """Process one normalized Telegram update with idempotency and auth enforcement."""
+        """Process one normalized inbound update with idempotency and auth enforcement."""
         if not self.storage.mark_update_processed(update.update_id):
             logger.debug("Skipping duplicate update_id=%s", update.update_id)
             return
 
         if update.message is not None:
-            await self._handle_message(update.message)
+            await self._handle_message(update.channel, update.message)
         elif update.callback is not None:
-            await self._handle_callback(update.callback)
+            await self._handle_callback(update.channel, update.callback)
 
-    async def _handle_message(self, msg: IncomingMessage) -> None:
-        if not self._is_authorized(msg.user_id, msg.chat_type):
+    async def _handle_message(self, channel: str, msg: IncomingMessage) -> None:
+        if not self._is_authorized(channel, msg.user_id, msg.chat_type, msg.guild_id):
             self.storage.record_audit(
                 user_id=msg.user_id,
                 action="incoming_message",
                 permission=PermissionLevel.DENY.value,
                 outcome="unauthorized",
-                details={"chat_type": msg.chat_type, "chat_id": msg.chat_id},
+                details={"channel": channel, "chat_type": msg.chat_type, "chat_id": msg.chat_id},
             )
             logger.warning(
-                "Rejected unauthorized message from user_id=%s chat_type=%s",
+                "Rejected unauthorized %s message from user_id=%s chat_type=%s",
+                channel,
                 msg.user_id,
                 msg.chat_type,
             )
@@ -165,12 +232,14 @@ class CompanionEngine:
             return
 
         if text.startswith("/"):
-            await self._dispatch_command(msg, text)
+            await self._dispatch_command(channel, msg, text)
             return
 
-        await self._dispatch_natural_language(msg, text)
+        await self._dispatch_natural_language(channel, msg, text)
 
-    async def _dispatch_command(self, msg: IncomingMessage, text: str) -> None:
+    async def _dispatch_command(self, channel: str, msg: IncomingMessage, text: str) -> None:
+        lang = self._lang()
+        client = self._client_for(channel)
         head, _, tail = text.partition(" ")
         cmd_name = head[1:].split("@", 1)[0].lower().strip()
         args_text = tail.strip()
@@ -181,10 +250,14 @@ class CompanionEngine:
 
         resolved = self.registry.resolve_command(cmd_name)
         if resolved is None:
-            await self.bot_client.send_message(
+            await client.send_message(
                 msg.chat_id,
                 OutgoingMessage(
-                    text=f"❓ Неизвестная команда /{cmd_name}. Отправьте /help для списка команд."
+                    text=tr(
+                        lang,
+                        en=f"❓ Unknown command /{cmd_name}. Send /help to see available commands.",
+                        ru=f"❓ Неизвестная команда /{cmd_name}. Отправьте /help для списка команд.",
+                    )
                 ),
             )
             return
@@ -197,16 +270,30 @@ class CompanionEngine:
                 level=spec.permission,
             )
         except PermissionErrorDenied:
-            await self.bot_client.send_message(
+            await client.send_message(
                 msg.chat_id,
-                OutgoingMessage(text="⛔ Эта операция запрещена политикой безопасности."),
+                OutgoingMessage(
+                    text=tr(
+                        lang,
+                        en="⛔ This operation is prohibited by security policy.",
+                        ru="⛔ Эта операция запрещена политикой безопасности.",
+                    )
+                ),
             )
             return
 
         progress_mid: int | None = None
-        if cmd_name in _PROGRESS_COMMANDS:
-            ids = await self.bot_client.send_message(
-                msg.chat_id, OutgoingMessage(text=f"⏳ Выполняю /{cmd_name}...")
+        # Discord deferred interactions already display a native thinking indicator
+        if cmd_name in _PROGRESS_COMMANDS and not msg.interaction_token:
+            ids = await client.send_message(
+                msg.chat_id,
+                OutgoingMessage(
+                    text=tr(
+                        lang,
+                        en=f"⏳ Running /{cmd_name}...",
+                        ru=f"⏳ Выполняю /{cmd_name}...",
+                    )
+                ),
             )
             progress_mid = ids[0] if ids else None
 
@@ -226,6 +313,7 @@ class CompanionEngine:
                 action=f"cmd:{cmd_name}",
                 permission=spec.permission.value,
                 outcome="ok",
+                details={"channel": channel},
             )
         except Exception as exc:
             logger.exception("Error running command /%s: %s", cmd_name, exc)
@@ -234,20 +322,29 @@ class CompanionEngine:
                 action=f"cmd:{cmd_name}",
                 permission=spec.permission.value,
                 outcome="error",
-                details={"error": str(exc)},
+                details={"channel": channel, "error": str(exc)},
             )
-            response = OutgoingMessage(text=f"⚠️ Ошибка выполнения /{cmd_name}: {exc}")
+            response = OutgoingMessage(
+                text=tr(
+                    lang,
+                    en=f"⚠️ Error executing /{cmd_name}: {exc}",
+                    ru=f"⚠️ Ошибка выполнения /{cmd_name}: {exc}",
+                )
+            )
 
         if progress_mid is not None:
-            await self.bot_client.edit_message(msg.chat_id, progress_mid, response)
+            await client.edit_message(msg.chat_id, progress_mid, response)
         else:
-            await self.bot_client.send_message(msg.chat_id, response)
+            await client.send_message(msg.chat_id, response)
 
-    async def _dispatch_natural_language(self, msg: IncomingMessage, text: str) -> None:
+    async def _dispatch_natural_language(
+        self, channel: str, msg: IncomingMessage, text: str
+    ) -> None:
+        lang = self._lang()
+        client = self._client_for(channel)
         if not self.ai_router.enabled:
-            # Deterministic helpful fallback without spending any LLM tokens
-            reply = self._deterministic_nl_hint(text)
-            await self.bot_client.send_message(msg.chat_id, reply)
+            reply = self._deterministic_nl_hint(text, lang)
+            await client.send_message(msg.chat_id, reply)
             return
 
         tools = self.registry.all_tools()
@@ -255,26 +352,43 @@ class CompanionEngine:
             ai_resp = await self.ai_router.route_intent(text, allowed_tools=tools)
         except Exception as exc:
             logger.warning("AI Router unavailable (%s); falling back to commands", exc)
-            await self.bot_client.send_message(
+            await client.send_message(
                 msg.chat_id,
                 OutgoingMessage(
-                    text="⚠️ AI-провайдер временно недоступен. Основные команды (/status, /mail, /browser, /threads, /help) работают напрямую."
+                    text=tr(
+                        lang,
+                        en="⚠️ AI provider is temporarily unavailable. Direct commands (/status, /mail, /browser, /threads, /help) still work.",
+                        ru="⚠️ AI-провайдер временно недоступен. Основные команды (/status, /mail, /browser, /threads, /help) работают напрямую.",
+                    )
                 ),
             )
             return
 
         if ai_resp.tool_call is None:
-            await self.bot_client.send_message(
+            await client.send_message(
                 msg.chat_id,
-                OutgoingMessage(text=ai_resp.text or "Не удалось определить действие. Попробуйте /help."),
+                OutgoingMessage(
+                    text=ai_resp.text
+                    or tr(
+                        lang,
+                        en="Could not determine an action. Try /help.",
+                        ru="Не удалось определить действие. Попробуйте /help.",
+                    )
+                ),
             )
             return
 
         resolved = self.registry.resolve_tool(ai_resp.tool_call.tool_name)
         if resolved is None:
-            await self.bot_client.send_message(
+            await client.send_message(
                 msg.chat_id,
-                OutgoingMessage(text="⛔ Запрошенный инструмент не зарегистрирован."),
+                OutgoingMessage(
+                    text=tr(
+                        lang,
+                        en="⛔ Requested tool is not registered.",
+                        ru="⛔ Запрошенный инструмент не зарегистрирован.",
+                    )
+                ),
             )
             return
 
@@ -287,9 +401,15 @@ class CompanionEngine:
                 details={"arguments": ai_resp.tool_call.arguments},
             )
         except PermissionErrorDenied:
-            await self.bot_client.send_message(
+            await client.send_message(
                 msg.chat_id,
-                OutgoingMessage(text="⛔ Это действие запрещено политикой безопасности."),
+                OutgoingMessage(
+                    text=tr(
+                        lang,
+                        en="⛔ This action is prohibited by security policy.",
+                        ru="⛔ Это действие запрещено политикой безопасности.",
+                    )
+                ),
             )
             return
 
@@ -305,17 +425,27 @@ class CompanionEngine:
                 user_id=msg.user_id,
                 chat_id=msg.chat_id,
                 action=f"tool:{tool_spec.name}",
-                description=f"Выполнить {tool_spec.name}",
+                description=f"Run {tool_spec.name}",
                 callback=_execute_tool,
             )
-            await self.bot_client.send_message(
+            await client.send_message(
                 msg.chat_id,
                 OutgoingMessage(
-                    text=f"⚠️ Подтвердите действие: {tool_spec.name}",
+                    text=tr(
+                        lang,
+                        en=f"⚠️ Please confirm action: {tool_spec.name}",
+                        ru=f"⚠️ Подтвердите действие: {tool_spec.name}",
+                    ),
                     buttons=[
                         [
-                            InlineButton("✅ Подтвердить", callback_data=f"confirm:yes:{pending.token}"),
-                            InlineButton("❌ Отмена", callback_data=f"confirm:no:{pending.token}"),
+                            InlineButton(
+                                tr(lang, en="✅ Confirm", ru="✅ Подтвердить"),
+                                callback_data=f"confirm:yes:{pending.token}",
+                            ),
+                            InlineButton(
+                                tr(lang, en="❌ Cancel", ru="❌ Отмена"),
+                                callback_data=f"confirm:no:{pending.token}",
+                            ),
                         ]
                     ],
                 ),
@@ -331,40 +461,81 @@ class CompanionEngine:
             permission=tool_spec.permission.value,
             outcome="ok",
         )
-        await self.bot_client.send_message(msg.chat_id, result)
+        await client.send_message(msg.chat_id, result)
 
     @staticmethod
-    def _deterministic_nl_hint(text: str) -> OutgoingMessage:
+    def _deterministic_nl_hint(text: str, lang: Lang) -> OutgoingMessage:
         lower = text.lower()
-        if any(k in lower for k in ("память", "оператив", "ram", "жрёт", "процесс")):
-            return OutgoingMessage(text="💡 AI отключён. Для проверки ресурсов используйте /status или /processes.")
-        if any(k in lower for k in ("почт", "письм", "gmail", "mail")):
-            return OutgoingMessage(text="💡 AI отключён. Для проверки почты используйте /mail, /digest или /unread.")
+        if any(k in lower for k in ("память", "оператив", "ram", "жрёт", "процесс", "memory", "cpu")):
+            return OutgoingMessage(
+                text=tr(
+                    lang,
+                    en="💡 AI is disabled. Use /status or /processes to inspect VPS resources.",
+                    ru="💡 AI отключён. Для проверки ресурсов используйте /status или /processes.",
+                )
+            )
+        if any(k in lower for k in ("почт", "письм", "gmail", "mail", "email")):
+            return OutgoingMessage(
+                text=tr(
+                    lang,
+                    en="💡 AI is disabled. Use /mail, /digest, or /unread to check Gmail.",
+                    ru="💡 AI отключён. Для проверки почты используйте /mail, /digest или /unread.",
+                )
+            )
         if "gemini" in lower:
-            return OutgoingMessage(text="💡 AI отключён. Чтобы открыть Gemini Web вручную, используйте /gemini.")
+            return OutgoingMessage(
+                text=tr(
+                    lang,
+                    en="💡 AI is disabled. Use /gemini to launch Gemini Web for manual use.",
+                    ru="💡 AI отключён. Чтобы открыть Gemini Web вручную, используйте /gemini.",
+                )
+            )
         if any(k in lower for k in ("браузер", "browser")):
-            return OutgoingMessage(text="💡 AI отключён. Используйте /browser или /stopbrowser.")
-        if any(k in lower for k in ("агент", "тред", "t3", "проект")):
-            return OutgoingMessage(text="💡 AI отключён. Используйте /agents, /threads или /projects.")
-        if any(k in lower for k in ("напомн", "задач")):
-            return OutgoingMessage(text="💡 AI отключён. Используйте /remind <время> <текст> или /tasks.")
+            return OutgoingMessage(
+                text=tr(
+                    lang,
+                    en="💡 AI is disabled. Use /browser or /stopbrowser.",
+                    ru="💡 AI отключён. Используйте /browser или /stopbrowser.",
+                )
+            )
+        if any(k in lower for k in ("агент", "тред", "t3", "проект", "agent", "thread")):
+            return OutgoingMessage(
+                text=tr(
+                    lang,
+                    en="💡 AI is disabled. Use /agents, /threads, or /projects.",
+                    ru="💡 AI отключён. Используйте /agents, /threads или /projects.",
+                )
+            )
+        if any(k in lower for k in ("напомн", "задач", "remind", "task")):
+            return OutgoingMessage(
+                text=tr(
+                    lang,
+                    en="💡 AI is disabled. Use /remind <when> <text> or /tasks.",
+                    ru="💡 AI отключён. Используйте /remind <время> <текст> или /tasks.",
+                )
+            )
         return OutgoingMessage(
-            text="🤖 AI-маршрутизатор сейчас отключён (детерминированный режим).\n"
-            "Используйте команды из /help или меню /start."
+            text=tr(
+                lang,
+                en="🤖 AI Router is disabled (deterministic mode).\nUse commands from /help or the /start menu.",
+                ru="🤖 AI-маршрутизатор сейчас отключён (детерминированный режим).\nИспользуйте команды из /help или меню /start.",
+            )
         )
 
-    async def _handle_callback(self, cb: IncomingCallback) -> None:
-        if not self._is_authorized(cb.user_id, cb.chat_type):
+    async def _handle_callback(self, channel: str, cb: IncomingCallback) -> None:
+        lang = self._lang()
+        client = self._client_for(channel)
+        if not self._is_authorized(channel, cb.user_id, cb.chat_type, cb.guild_id):
             self.storage.record_audit(
                 user_id=cb.user_id,
                 action="callback_query",
                 permission=PermissionLevel.DENY.value,
                 outcome="unauthorized",
-                details={"chat_type": cb.chat_type},
+                details={"channel": channel, "chat_type": cb.chat_type},
             )
             return
 
-        await self.bot_client.answer_callback(cb.callback_id)
+        await client.answer_callback(cb.callback_id)
 
         parts = cb.data.split(":", 2)
         if len(parts) < 2:
@@ -378,8 +549,9 @@ class CompanionEngine:
                 user_id=cb.user_id,
                 chat_id=cb.chat_id,
                 approved=(action == "yes"),
+                lang=lang,
             )
-            await self.bot_client.edit_message(cb.chat_id, cb.message_id, res)
+            await client.edit_message(cb.chat_id, cb.message_id, res)
             return
 
         skill = self.registry.get_skill(prefix)
@@ -396,7 +568,10 @@ class CompanionEngine:
         )
         res = await skill.handle_callback(req)
         if res is not None:
-            await self.bot_client.send_message(cb.chat_id, res)
+            if channel == "discord" and cb.message_id > 0 and action.startswith("toggle_"):
+                await client.edit_message(cb.chat_id, cb.message_id, res)
+            else:
+                await client.send_message(cb.chat_id, res)
 
 
 def build_default_registry(
@@ -433,7 +608,7 @@ def build_engine_from_config(
     x_client: XAPIClientProtocol | None = None,
     ai_router: AIRouter | None = None,
 ) -> CompanionEngine:
-    """Construct a complete CompanionEngine wired to the configured transport."""
+    """Construct a complete CompanionEngine wired to all enabled transports (Telegram and/or Discord)."""
     storage = SQLiteStorage(
         ":memory:" if config.app.dry_run and config.app.data_dir == ":memory:" else config.app.db_path,
         max_audit_entries=config.app.max_audit_entries,
@@ -449,42 +624,74 @@ def build_engine_from_config(
         ai_router=router,
     )
 
-    bot_client: BotClient
-    transport: TelegramTransport
+    if config.app.dry_run or (config.telegram.enabled and config.telegram.transport == "dry_run"):
+        bot_client: BotClient = DryRunBotClient(echo=dry_run_echo)
+        transport: TelegramTransport = DryRunTransport()
+        return CompanionEngine(
+            config=config,
+            storage=storage,
+            bot_client=bot_client,
+            transport=transport,
+            registry=registry,
+            ai_router=router,
+            primary_channel="telegram",
+        )
 
-    if config.app.dry_run or config.telegram.transport == "dry_run":
-        bot_client = DryRunBotClient(echo=dry_run_echo)
-        transport = DryRunTransport()
-    else:
+    channels: dict[str, tuple[BotClient, TelegramTransport]] = {}
+
+    if config.telegram.enabled:
         token = config.telegram.get_bot_token()
-        api_client = TelegramAPIClient(
+        tg_client = TelegramAPIClient(
             token, request_timeout=float(config.telegram.request_timeout_seconds)
         )
-        bot_client = api_client
+        tg_transport: TelegramTransport
         if config.telegram.transport == "webhook":
-            transport = WebhookTransport(
+            tg_transport = WebhookTransport(
                 host=config.telegram.webhook_listen_host,
                 port=config.telegram.webhook_listen_port,
                 path=config.telegram.webhook_path,
                 secret_token=config.telegram.get_webhook_secret(),
                 public_url=config.telegram.webhook_public_url,
-                client=api_client,
+                client=tg_client,
                 max_body_bytes=config.telegram.webhook_max_body_bytes,
                 max_concurrent_updates=config.telegram.max_concurrent_updates,
             )
         else:
-            transport = LongPollingTransport(
-                api_client,
+            tg_transport = LongPollingTransport(
+                tg_client,
                 storage,
                 poll_timeout=config.telegram.poll_timeout_seconds,
                 max_concurrent_updates=config.telegram.max_concurrent_updates,
             )
+        channels["telegram"] = (tg_client, tg_transport)
+
+    if config.discord.enabled:
+        d_token = config.discord.get_bot_token()
+        d_client = DiscordAPIClient(
+            d_token,
+            base_url=config.discord.api_base_url,
+            request_timeout=float(config.discord.request_timeout_seconds),
+        )
+        d_transport = DiscordGatewayTransport(
+            client=d_client,
+            bot_token=d_token,
+            gateway_url=config.discord.gateway_url,
+            commands_to_sync=registry.all_commands(),
+            guild_id_for_slash_sync=config.discord.guild_id_for_slash_sync,
+            enable_message_content_intent=config.discord.enable_message_content_intent,
+        )
+        channels["discord"] = (d_client, d_transport)
+
+    primary_name = "telegram" if "telegram" in channels else next(iter(channels.keys()))
+    primary_client, primary_transport = channels.pop(primary_name)
 
     return CompanionEngine(
         config=config,
         storage=storage,
-        bot_client=bot_client,
-        transport=transport,
+        bot_client=primary_client,
+        transport=primary_transport,
         registry=registry,
         ai_router=router,
+        extra_channels=channels,
+        primary_channel=primary_name,
     )

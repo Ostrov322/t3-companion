@@ -1,4 +1,4 @@
-"""Opt-in AI News skill: official RSS/Atom/YouTube feeds, Official X API v2, and dynamic subscriptions."""
+"""Opt-in AI News skill: official RSS/Atom/YouTube feeds, Official X API v2, and dynamic subscriptions (EN/RU)."""
 
 from __future__ import annotations
 
@@ -29,7 +29,6 @@ from t3_companion.integrations.news_clients import (
     XAPIClientProtocol,
 )
 
-# Official X API v2 pay-per-use reference rate ($0.005 / post read)
 _X_USD_PER_POST = 0.005
 _X_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
 
@@ -52,7 +51,7 @@ class NewsSkill(BaseSkill):
     """Aggregates AI updates from RSS/Atom feeds and Official X API v2 with /subs and /unsub."""
 
     name = "news"
-    description = "Дайджест AI-новостей, подписки на X-авторов (/news @handle, /subs, /unsub) и RSS"
+    description = "AI news digest, X handle subscriptions (/news @handle, /subs, /unsub), and RSS"
 
     def __init__(
         self,
@@ -68,20 +67,20 @@ class NewsSkill(BaseSkill):
         return [
             CommandSpec(
                 "news",
-                "Сводка AI-новостей или быстрая подписка на автора",
+                "AI news digest or quick-subscribe to an X handle / RSS feed",
                 PermissionLevel.READ,
-                usage="/news [all|rss|x | @handle | add <@handle|url> [имя]]",
+                usage="[all|rss|x | @handle | add <@handle|url> [name]]",
             ),
             CommandSpec(
                 "subs",
-                "Показать все подписки (X-авторы и RSS-фиды)",
+                "List all active X author and RSS/YouTube subscriptions",
                 PermissionLevel.READ,
             ),
             CommandSpec(
                 "unsub",
-                "Отписаться от X-автора или RSS-фида",
+                "Unsubscribe from an X author or RSS feed",
                 PermissionLevel.ACTION,
-                usage="/unsub <@handle | url | название>",
+                usage="<@handle | url | name>",
             ),
         ]
 
@@ -122,7 +121,6 @@ class NewsSkill(BaseSkill):
         )
 
     def effective_x_handles(self) -> list[str]:
-        """Merge config.toml handles with dynamic SQLite additions/removals."""
         assert self.runtime is not None
         handles: dict[str, str] = {}
         for h in self.runtime.config.news.x_handles:
@@ -138,7 +136,6 @@ class NewsSkill(BaseSkill):
         return list(handles.values())
 
     def effective_rss_feeds(self) -> list[NewsFeedEntry]:
-        """Merge config.toml RSS feeds with dynamic SQLite additions/removals."""
         assert self.runtime is not None
         feeds: dict[str, NewsFeedEntry] = {
             f.url.strip(): f for f in self.runtime.config.news.rss_feeds
@@ -159,12 +156,13 @@ class NewsSkill(BaseSkill):
         if req.command == "unsub":
             if not req.args:
                 return OutgoingMessage(
-                    text="Использование: /unsub @elonmusk (или /unsub <URL или название RSS>).\n"
-                    "Посмотреть все подписки: /subs"
+                    text=self.t(
+                        en="Usage: /unsub @elonmusk (or /unsub <RSS URL or name>).\nView all subscriptions: /subs",
+                        ru="Использование: /unsub @elonmusk (или /unsub <URL или название RSS>).\nПосмотреть все подписки: /subs",
+                    )
                 )
             return self._unsubscribe(req.args_text, user_id=req.user_id)
 
-        # /news ...
         if not req.args:
             return await self.build_news_digest(mode="all", incremental=False)
 
@@ -178,14 +176,19 @@ class NewsSkill(BaseSkill):
         if lower in {"remove", "del", "unsub"}:
             target = req.args_text[len(first) :].strip()
             if not target:
-                return OutgoingMessage(text="Использование: /unsub @handle")
+                return OutgoingMessage(
+                    text=self.t(en="Usage: /unsub @handle", ru="Использование: /unsub @handle")
+                )
             return self._unsubscribe(target, user_id=req.user_id)
         if first.startswith("@"):
             return self._subscribe_x(first, user_id=req.user_id)
         if lower == "add":
             if len(req.args) < 2:
                 return OutgoingMessage(
-                    text="Использование:\n• /news @elonmusk\n• /news add @sama\n• /news add https://example.com/rss.xml Название"
+                    text=self.t(
+                        en="Usage:\n• /news @elonmusk\n• /news add @sama\n• /news add https://example.com/rss.xml Blog",
+                        ru="Использование:\n• /news @elonmusk\n• /news add @sama\n• /news add https://example.com/rss.xml Название",
+                    )
                 )
             target = req.args[1].strip()
             if target.startswith(("http://", "https://")):
@@ -197,14 +200,25 @@ class NewsSkill(BaseSkill):
             return self._subscribe_rss(first, label, user_id=req.user_id)
 
         return OutgoingMessage(
-            text=(
-                "Не понял аргумент для /news.\n\n"
-                "Примеры:\n"
-                "• /news — сводка новостей\n"
-                "• /news @elonmusk — подписаться на посты автора в X за сутки\n"
-                "• /news add https://example.com/rss.xml Блог — добавить RSS/YouTube\n"
-                "• /subs — список всех подписок\n"
-                "• /unsub @elonmusk — отписаться"
+            text=self.t(
+                en=(
+                    "Unrecognized /news argument.\n\n"
+                    "Examples:\n"
+                    "• /news — fetch AI digest\n"
+                    "• /news @elonmusk — subscribe to X author\n"
+                    "• /news add https://example.com/rss.xml Blog — add RSS/YouTube feed\n"
+                    "• /subs — list all subscriptions\n"
+                    "• /unsub @elonmusk — unsubscribe"
+                ),
+                ru=(
+                    "Не понял аргумент для /news.\n\n"
+                    "Примеры:\n"
+                    "• /news — сводка новостей\n"
+                    "• /news @elonmusk — подписаться на посты автора в X за сутки\n"
+                    "• /news add https://example.com/rss.xml Блог — добавить RSS/YouTube\n"
+                    "• /subs — список всех подписок\n"
+                    "• /unsub @elonmusk — отписаться"
+                ),
             )
         )
 
@@ -216,7 +230,12 @@ class NewsSkill(BaseSkill):
             for feed in self.effective_rss_feeds():
                 if _short_hash(feed.url) == req.payload:
                     return self._unsubscribe(feed.url, user_id=req.user_id)
-            return OutgoingMessage(text="Подписка на этот RSS-фид уже удалена.")
+            return OutgoingMessage(
+                text=self.t(
+                    en="This RSS feed subscription was already removed.",
+                    ru="Подписка на этот RSS-фид уже удалена.",
+                )
+            )
         return None
 
     async def invoke_tool(
@@ -234,7 +253,10 @@ class NewsSkill(BaseSkill):
         handle = raw_handle.lstrip("@").strip()
         if not _X_HANDLE_RE.match(handle):
             return OutgoingMessage(
-                text=f"❌ Некорректный X-ник: {raw_handle!r}. Допустимы 1–15 латинских букв, цифр и «_»."
+                text=self.t(
+                    en=f"❌ Invalid X handle: {raw_handle!r}. Use 1–15 letters, digits, or '_'.",
+                    ru=f"❌ Некорректный X-ник: {raw_handle!r}. Допустимы 1–15 латинских букв, цифр и «_».",
+                )
             )
         self.runtime.storage.upsert_news_subscription(
             kind="x", target=handle.lower(), label=f"@{handle}", state="active"
@@ -249,19 +271,38 @@ class NewsSkill(BaseSkill):
         cfg = self.runtime.config.news
         note = ""
         if not cfg.enabled or not cfg.x_api_enabled:
-            note = (
-                "\n\nℹ️ Примечание: сейчас X API v2 отключён в config.toml "
-                "(`news.enabled` / `news.x_api_enabled = false`). "
-                "Подписка сохранена и начнёт работать сразу после подключения Bearer Token."
+            note = self.t(
+                en=(
+                    "\n\nℹ️ Note: Official X API v2 is currently disabled in config.toml "
+                    "(`news.enabled` / `news.x_api_enabled = false`). "
+                    "Subscription is saved and activates once you add a Bearer Token."
+                ),
+                ru=(
+                    "\n\nℹ️ Примечание: сейчас X API v2 отключён в config.toml "
+                    "(`news.enabled` / `news.x_api_enabled = false`). "
+                    "Подписка сохранена и начнёт работать сразу после подключения Bearer Token."
+                ),
             )
         return OutgoingMessage(
-            text=(
-                f"✅ Подписка добавлена: 𝕏 @{handle}\n"
-                f"Свежие посты за сутки будут попадать в /news и ежедневную сводку ({cfg.daily_digest_time})."
-                f"{note}"
+            text=self.t(
+                en=(
+                    f"✅ Subscribed: 𝕏 @{handle}\n"
+                    f"New daily posts will appear in /news and the daily digest ({cfg.daily_digest_time})."
+                    f"{note}"
+                ),
+                ru=(
+                    f"✅ Подписка добавлена: 𝕏 @{handle}\n"
+                    f"Свежие посты за сутки будут попадать в /news и ежедневную сводку ({cfg.daily_digest_time})."
+                    f"{note}"
+                ),
             ),
             buttons=[
-                [InlineButton(f"❌ Отписаться от @{handle}", callback_data=f"news:unsub_x:{handle.lower()}")]
+                [
+                    InlineButton(
+                        self.t(en=f"❌ Unsubscribe @{handle}", ru=f"❌ Отписаться от @{handle}"),
+                        callback_data=f"news:unsub_x:{handle.lower()}",
+                    )
+                ]
             ],
         )
 
@@ -273,7 +314,10 @@ class NewsSkill(BaseSkill):
         url = _validate_feed_url(raw_url)
         if url is None:
             return OutgoingMessage(
-                text="❌ Некорректный или небезопасный URL фида (должен быть http/https без логина/пароля)."
+                text=self.t(
+                    en="❌ Invalid or unsafe feed URL (must be http/https without embedded credentials).",
+                    ru="❌ Некорректный или небезопасный URL фида (должен быть http/https без логина/пароля).",
+                )
             )
         clean_label = label.strip()[:60] or urlparse(url).netloc
         self.runtime.storage.upsert_news_subscription(
@@ -287,11 +331,17 @@ class NewsSkill(BaseSkill):
             details={"url": url, "label": clean_label},
         )
         return OutgoingMessage(
-            text=f"✅ RSS/Atom-фид добавлен: 🌐 {clean_label}\n{url}",
+            text=self.t(
+                en=f"✅ RSS/Atom feed added: 🌐 {clean_label}\n{url}",
+                ru=f"✅ RSS/Atom-фид добавлен: 🌐 {clean_label}\n{url}",
+            ),
             buttons=[
                 [
                     InlineButton(
-                        f"❌ Отписаться ({clean_label[:18]})",
+                        self.t(
+                            en=f"❌ Unsubscribe ({clean_label[:18]})",
+                            ru=f"❌ Отписаться ({clean_label[:18]})",
+                        ),
                         callback_data=f"news:unsub_rss:{_short_hash(url)}",
                     )
                 ]
@@ -305,9 +355,13 @@ class NewsSkill(BaseSkill):
         )
         cleaned = raw_target.strip()
         if not cleaned:
-            return OutgoingMessage(text="Укажите @handle или URL/название фида для отписки.")
+            return OutgoingMessage(
+                text=self.t(
+                    en="Specify an @handle or RSS URL/name to unsubscribe.",
+                    ru="Укажите @handle или URL/название фида для отписки.",
+                )
+            )
 
-        # 1. Try X handle match
         if cleaned.startswith("@") or _X_HANDLE_RE.match(cleaned):
             candidate = cleaned.lstrip("@").lower()
             active_x = {h.lower(): h for h in self.effective_x_handles()}
@@ -323,9 +377,13 @@ class NewsSkill(BaseSkill):
                     outcome="ok",
                     details={"handle": orig},
                 )
-                return OutgoingMessage(text=f"🗑 Отписал от 𝕏 @{orig}.")
+                return OutgoingMessage(
+                    text=self.t(
+                        en=f"🗑 Unsubscribed from 𝕏 @{orig}.",
+                        ru=f"🗑 Отписал от 𝕏 @{orig}.",
+                    )
+                )
 
-        # 2. Try RSS URL or case-insensitive feed name match
         for feed in self.effective_rss_feeds():
             if cleaned == feed.url or cleaned.lower() == feed.name.lower():
                 self.runtime.storage.upsert_news_subscription(
@@ -338,10 +396,18 @@ class NewsSkill(BaseSkill):
                     outcome="ok",
                     details={"url": feed.url, "label": feed.name},
                 )
-                return OutgoingMessage(text=f"🗑 Отписал от RSS-фида: 🌐 {feed.name}.")
+                return OutgoingMessage(
+                    text=self.t(
+                        en=f"🗑 Unsubscribed from RSS feed: 🌐 {feed.name}.",
+                        ru=f"🗑 Отписал от RSS-фида: 🌐 {feed.name}.",
+                    )
+                )
 
         return OutgoingMessage(
-            text=f"❓ Подписка «{cleaned}» не найдена. Проверьте список через /subs."
+            text=self.t(
+                en=f"❓ Subscription '{cleaned}' not found. Check /subs.",
+                ru=f"❓ Подписка «{cleaned}» не найдена. Проверьте список через /subs.",
+            )
         )
 
     def render_subscriptions(self) -> OutgoingMessage:
@@ -350,28 +416,53 @@ class NewsSkill(BaseSkill):
         rss_feeds = self.effective_rss_feeds()
         cfg = self.runtime.config.news
 
-        lines = ["📌 Активные подписки на новости\n"]
+        lines = [self.t(en="📌 Active News Subscriptions\n", ru="📌 Активные подписки на новости\n")]
         buttons: list[list[InlineButton]] = []
 
         if x_handles:
-            x_status = "вкл" if (cfg.enabled and cfg.x_api_enabled) else "выкл в config.toml"
-            lines.append(f"𝕏 Авторы X ({len(x_handles)}, X API: {x_status}):")
+            x_status = (
+                self.t(en="ON", ru="вкл")
+                if (cfg.enabled and cfg.x_api_enabled)
+                else self.t(en="OFF in config.toml", ru="выкл в config.toml")
+            )
+            lines.append(
+                self.t(
+                    en=f"𝕏 X Authors ({len(x_handles)}, X API: {x_status}):",
+                    ru=f"𝕏 Авторы X ({len(x_handles)}, X API: {x_status}):",
+                )
+            )
             for h in x_handles:
                 lines.append(f"• @{h}")
-                if len(buttons) < 8:
+                if len(buttons) < 5:
                     buttons.append(
-                        [InlineButton(f"❌ Отписаться @{h}", callback_data=f"news:unsub_x:{h.lower()}")]
+                        [
+                            InlineButton(
+                                self.t(en=f"❌ Unsub @{h}", ru=f"❌ Отписаться @{h}"),
+                                callback_data=f"news:unsub_x:{h.lower()}",
+                            )
+                        ]
                     )
             lines.append("")
         else:
-            lines.append("𝕏 Подписок на авторов X нет.\n")
+            lines.append(
+                self.t(en="𝕏 No X author subscriptions.\n", ru="𝕏 Подписок на авторов X нет.\n")
+            )
 
         if rss_feeds:
-            rss_status = "вкл" if cfg.enabled else "выкл в config.toml"
-            lines.append(f"🌐 RSS / YouTube фиды ({len(rss_feeds)}, модуль: {rss_status}):")
+            rss_status = (
+                self.t(en="ON", ru="вкл")
+                if cfg.enabled
+                else self.t(en="OFF in config.toml", ru="выкл в config.toml")
+            )
+            lines.append(
+                self.t(
+                    en=f"🌐 RSS / YouTube Feeds ({len(rss_feeds)}, module: {rss_status}):",
+                    ru=f"🌐 RSS / YouTube фиды ({len(rss_feeds)}, модуль: {rss_status}):",
+                )
+            )
             for f in rss_feeds:
                 lines.append(f"• {f.name} — {f.url}")
-                if len(buttons) < 10:
+                if len(buttons) < 5:
                     buttons.append(
                         [
                             InlineButton(
@@ -382,12 +473,23 @@ class NewsSkill(BaseSkill):
                     )
             lines.append("")
         else:
-            lines.append("🌐 RSS-фиды не добавлены.\n")
+            lines.append(
+                self.t(en="🌐 No RSS feeds added.\n", ru="🌐 RSS-фиды не добавлены.\n")
+            )
 
         lines.append(
-            "Добавить автора: /news @elonmusk\n"
-            "Добавить RSS: /news add https://example.com/rss.xml Имя\n"
-            "Отписаться: /unsub @elonmusk"
+            self.t(
+                en=(
+                    "Subscribe X: /news @elonmusk\n"
+                    "Add RSS: /news add https://example.com/rss.xml Name\n"
+                    "Unsubscribe: /unsub @elonmusk"
+                ),
+                ru=(
+                    "Добавить автора: /news @elonmusk\n"
+                    "Добавить RSS: /news add https://example.com/rss.xml Имя\n"
+                    "Отписаться: /unsub @elonmusk"
+                ),
+            )
         )
         return OutgoingMessage(text="\n".join(lines).strip(), buttons=buttons)
 
@@ -398,10 +500,17 @@ class NewsSkill(BaseSkill):
         cfg = self.runtime.config.news
         if not cfg.enabled:
             return OutgoingMessage(
-                text=(
-                    "📰 Модуль AI-новостей отключён (`news.enabled = false`).\n"
-                    "Вы уже можете управлять списком авторов через `/news @handle`, `/subs` и `/unsub @handle`, "
-                    "а когда включите `news.enabled = true` в config.toml — сводка начнёт работать."
+                text=self.t(
+                    en=(
+                        "📰 AI News module is disabled (`news.enabled = false`).\n"
+                        "You can already curate your list via `/news @handle`, `/subs`, and `/unsub @handle`, "
+                        "then enable `news.enabled = true` in config.toml."
+                    ),
+                    ru=(
+                        "📰 Модуль AI-новостей отключён (`news.enabled = false`).\n"
+                        "Вы уже можете управлять списком авторов через `/news @handle`, `/subs` и `/unsub @handle`, "
+                        "а когда включите `news.enabled = true` в config.toml — сводка начнёт работать."
+                    ),
                 )
             )
 
@@ -425,10 +534,15 @@ class NewsSkill(BaseSkill):
                 items.extend(x_items)
             elif mode == "x":
                 return OutgoingMessage(
-                    text=(
-                        "𝕏 Официальный X API v2 не настроен (`news.x_api_enabled = false` "
-                        "или не задан `T3_COMPANION_X_BEARER_TOKEN`) либо нет подписок (/subs).\n"
-                        "Инструкция по pay-per-use подключению — в docs/setup-telegram-gmail.md."
+                    text=self.t(
+                        en=(
+                            "𝕏 Official X API v2 is not configured (`news.x_api_enabled = false` "
+                            "or missing `T3_COMPANION_X_BEARER_TOKEN`) or no handles subscribed (/subs)."
+                        ),
+                        ru=(
+                            "𝕏 Официальный X API v2 не настроен (`news.x_api_enabled = false` "
+                            "или не задан `T3_COMPANION_X_BEARER_TOKEN`) либо нет подписок (/subs)."
+                        ),
                     )
                 )
 
@@ -447,18 +561,25 @@ class NewsSkill(BaseSkill):
                 )
 
         if not selected:
-            return OutgoingMessage(text="📭 Новых AI-новостей по настроенным источникам нет.")
+            return OutgoingMessage(
+                text=self.t(
+                    en="📭 No new AI news from configured sources.",
+                    ru="📭 Новых AI-новостей по настроенным источникам нет.",
+                )
+            )
 
         tz = self._user_tz()
         today_str = datetime.now(tz).strftime("%d.%m.%Y")
-        lines = [f"📰 AI-дайджест за {today_str}\n"]
+        lines = [
+            self.t(en=f"📰 AI News Digest — {today_str}\n", ru=f"📰 AI-дайджест за {today_str}\n")
+        ]
         buttons: list[list[InlineButton]] = []
 
         for idx, item in enumerate(selected, start=1):
             icon = "𝕏" if item.kind == "x" else "🌐"
             when = datetime.fromtimestamp(item.published_at, tz=tz).strftime("%d.%m %H:%M")
             lines.append(f"{idx}. {icon} [{when}] {item.source}: {item.title}")
-            if len(buttons) < 6:
+            if len(buttons) < 5:
                 buttons.append([InlineButton(f"🔗 {idx}. {item.source[:22]}", url=item.url)])
 
         if cfg.x_api_enabled:
@@ -470,7 +591,10 @@ class NewsSkill(BaseSkill):
             )
             est_cost = used * _X_USD_PER_POST
             lines.append(
-                f"\n𝕏 X API v2 сегодня: {used}/{cfg.x_max_posts_per_day} постов (~${est_cost:.3f})"
+                self.t(
+                    en=f"\n𝕏 X API v2 today: {used}/{cfg.x_max_posts_per_day} posts (~${est_cost:.3f})",
+                    ru=f"\n𝕏 X API v2 сегодня: {used}/{cfg.x_max_posts_per_day} постов (~${est_cost:.3f})",
+                )
             )
 
         return OutgoingMessage(text="\n".join(lines), buttons=buttons)

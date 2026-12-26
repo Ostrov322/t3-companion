@@ -9,7 +9,7 @@ This file defines the non-negotiable architectural invariants, security boundari
 1. **Zero third-party runtime dependencies:** Everything under `src/t3_companion/` MUST use the Python 3.13 standard library only (`asyncio`, `sqlite3`, `tomllib`, `zoneinfo`, `urllib`, `http`, `email`, `html.parser`, `ctypes`, `hmac`). Do not introduce `requests`, `aiohttp`, `aiogram`, `sqlalchemy`, Docker, Redis, or heavy frameworks into runtime code.
 2. **Deterministic first, AI strictly opt-in:** All core features (server monitor, reminders, Gmail rule filtering, Browser on Demand, T3 Code read-only monitoring) MUST function cleanly with `ai.enabled = false`. Never require an LLM call for routine commands.
 3. **Single-process modular core:** Keep one lightweight `asyncio` process (target < 50 MiB RSS, < 1% idle CPU, zero busy polling).
-4. **Clean-room open-source:** NEVER commit personal domains, VPS hostnames, Telegram User IDs, OAuth client IDs, real secrets, or local paths (`config.toml`, `secrets/`, `data/` are gitignored). All code, comments, commit messages, and technical docs are in **English**; Telegram bot user-facing strings default to Russian (`app.language = "ru"`).
+4. **Clean-room open-source:** NEVER commit personal domains, VPS hostnames, Telegram User IDs, OAuth client IDs, real secrets, or local paths (`config.toml`, `secrets/`, `data/` are gitignored). All code, comments, commit messages, and technical docs are in **English**; bot user-facing strings are bilingual (**EN / RU**) via `core/i18n.py` (`app.language = "en"` in `config.example.toml`, live-switchable via `/settings lang en|ru`).
 
 ---
 
@@ -22,18 +22,22 @@ src/t3_companion/
 ├── logging_setup.py         # Rotating logger + global SecretRedactor
 ├── core/
 │   ├── types.py             # PermissionLevel, Priority, InlineButton, OutgoingMessage, CommandSpec, ToolSpec
+│   ├── i18n.py              # Bilingual EN / RU resolver (SQLite live override + config fallback)
 │   ├── storage.py           # SQLite WAL, schema migrations, FTS5 memory, dedup, redacted audit_log
 │   ├── permissions.py       # READ/ACTION/CONFIRM/DENY + single-use cryptographic TTL tokens
 │   ├── event_bus.py         # Async pub/sub with per-subscriber error isolation
 │   ├── notifications.py     # Quiet hours (explicit IANA TZ), dedup, cooldown, hysteresis + recovery
 │   ├── scheduler.py         # Persistent once/interval/daily jobs, restart recovery, retry backoff
 │   ├── skill.py             # BaseSkill contract + SkillRegistry
-│   └── engine.py            # CompanionEngine (auth, dedup, command/callback/AI routing)
+│   └── engine.py            # CompanionEngine (multi-channel Telegram + Discord auth, dedup, routing)
 ├── transport/
 │   ├── base.py              # Protocols, 4096-char chunking, Update parser
 │   ├── telegram_api.py      # Official Telegram Bot API HTTPS client (429 backoff, multipart)
 │   ├── polling.py           # LongPollingTransport (default, zero inbound ports)
 │   ├── webhook.py           # WebhookTransport (loopback-only + X-Telegram-Bot-Api-Secret-Token)
+│   ├── discord_ws.py        # Minimal RFC 6455 asyncio WebSocket client (pure stdlib)
+│   ├── discord_api.py       # Official Discord REST v10 client (2000-char chunking, Slash Commands, ActionRows)
+│   ├── discord_gateway.py   # Discord Gateway v10 transport (heartbeat, resume, interaction defer)
 │   └── dry_run.py           # Offline DryRunBotClient + DryRunTransport
 ├── integrations/
 │   ├── system_metrics.py    # /proc reader, PSS via smaps_rollup, read-only systemctl is-active

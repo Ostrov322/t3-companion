@@ -1,4 +1,4 @@
-"""Phase 3 Browser on Demand skill: /browser, /gemini (manual-only), /stopbrowser, real inactivity watcher."""
+"""Phase 3 Browser on Demand skill: /browser, /gemini (manual-only), /stopbrowser (EN/RU)."""
 
 from __future__ import annotations
 
@@ -37,16 +37,10 @@ def _validate_safe_url(raw: str) -> str | None:
 
 
 class BrowserSkill(BaseSkill):
-    """Browser-on-Demand lifecycle skill integrating with existing protected noVNC.
-
-    Policy guarantees:
-    - `/gemini` strictly opens Gemini Web for MANUAL user interaction (no scraping/automation).
-    - Never touches unrelated Firefox processes or T3 Code headless Chrome.
-    - Auto-shutdown uses real user activity (X11 idle + VNC sockets) with pre-shutdown warning & Extend button.
-    """
+    """Browser-on-Demand lifecycle skill integrating with existing protected noVNC."""
 
     name = "browser"
-    description = "Запуск браузера по запросу (noVNC), ручной Gemini Web и автозавершение по бездействию"
+    description = "Browser on Demand over noVNC, manual Gemini Web, and real-idle auto-shutdown"
 
     def __init__(self, browser_runtime: BrowserRuntimeProtocol | None = None) -> None:
         super().__init__()
@@ -57,18 +51,18 @@ class BrowserSkill(BaseSkill):
         return [
             CommandSpec(
                 "browser",
-                "Открыть управляемый браузер (опционально URL)",
+                "Launch managed browser session (optional URL)",
                 PermissionLevel.ACTION,
-                usage="/browser [https://...]",
+                usage="[https://...]",
             ),
             CommandSpec(
                 "gemini",
-                "Открыть Gemini Web в обычном браузере для ручной работы",
+                "Open Gemini Web in managed browser for manual use",
                 PermissionLevel.ACTION,
             ),
             CommandSpec(
                 "stopbrowser",
-                "Остановить управляемую сессию браузера",
+                "Stop the managed browser session (requires confirmation)",
                 PermissionLevel.CONFIRM,
             ),
         ]
@@ -116,7 +110,12 @@ class BrowserSkill(BaseSkill):
     async def handle_command(self, req: CommandRequest) -> OutgoingMessage:
         assert self.runtime is not None and self._browser is not None
         if not self.runtime.config.browser.enabled:
-            return OutgoingMessage(text="Модуль Browser on Demand отключён в конфигурации.")
+            return OutgoingMessage(
+                text=self.t(
+                    en="Browser on Demand module is disabled in configuration.",
+                    ru="Модуль Browser on Demand отключён в конфигурации.",
+                )
+            )
 
         if req.command == "browser":
             url: str | None = None
@@ -124,21 +123,30 @@ class BrowserSkill(BaseSkill):
                 url = _validate_safe_url(req.args_text)
                 if url is None:
                     return OutgoingMessage(
-                        text="❌ Некорректный или небезопасный URL (учётные данные в URL запрещены)."
+                        text=self.t(
+                            en="❌ Invalid or unsafe URL (embedded credentials are forbidden).",
+                            ru="❌ Некорректный или небезопасный URL (учётные данные в URL запрещены).",
+                        )
                     )
-            return await self._launch_and_reply(url=url, label="Управляемый браузер")
+            return await self._launch_and_reply(
+                url=url,
+                label=self.t(en="Managed browser", ru="Управляемый браузер"),
+            )
 
         if req.command == "gemini":
             return await self._launch_and_reply(
                 url=self.runtime.config.browser.gemini_url,
-                label="Gemini Web (ручной режим)",
+                label=self.t(en="Gemini Web (manual mode)", ru="Gemini Web (ручной режим)"),
             )
 
         if req.command == "stopbrowser":
             state = self._browser.get_state()
             if not state.running:
                 return OutgoingMessage(
-                    text="⚪ Управляемая сессия браузера сейчас не запущена (сторонние процессы не затрагиваются)."
+                    text=self.t(
+                        en="⚪ No managed browser session is running (external processes are untouched).",
+                        ru="⚪ Управляемая сессия браузера сейчас не запущена (сторонние процессы не затрагиваются).",
+                    )
                 )
 
             async def _do_stop() -> OutgoingMessage:
@@ -146,30 +154,53 @@ class BrowserSkill(BaseSkill):
                 stopped = await self._browser.stop()
                 if stopped:
                     return OutgoingMessage(
-                        text="✅ Управляемая сессия браузера корректно завершена (cookies и профиль сохранены)."
+                        text=self.t(
+                            en="✅ Managed browser session stopped gracefully (profile and cookies preserved).",
+                            ru="✅ Управляемая сессия браузера корректно завершена (cookies и профиль сохранены).",
+                        )
                     )
-                return OutgoingMessage(text="⚪ Управляемая сессия браузера уже остановлена.")
+                return OutgoingMessage(
+                    text=self.t(
+                        en="⚪ Managed browser session is already stopped.",
+                        ru="⚪ Управляемая сессия браузера уже остановлена.",
+                    )
+                )
 
             pending = self.runtime.permissions.create_confirmation(
                 user_id=req.user_id,
                 chat_id=req.chat_id,
                 action="browser_stop",
-                description=f"Остановить управляемую сессию браузера (PID {state.pid})",
+                description=self.t(
+                    en=f"Stop managed browser session (PID {state.pid})",
+                    ru=f"Остановить управляемую сессию браузера (PID {state.pid})",
+                ),
                 callback=_do_stop,
             )
             return OutgoingMessage(
-                text=(
-                    f"⚠️ Активна управляемая сессия браузера (PID {state.pid}).\n"
-                    "Подтвердите завершение сессии (профиль и cookies сохранятся):"
+                text=self.t(
+                    en=(
+                        f"⚠️ Managed browser session is active (PID {state.pid}).\n"
+                        "Confirm stopping the session (profile and cookies will be preserved):"
+                    ),
+                    ru=(
+                        f"⚠️ Активна управляемая сессия браузера (PID {state.pid}).\n"
+                        "Подтвердите завершение сессии (профиль и cookies сохранятся):"
+                    ),
                 ),
                 buttons=[
                     [
-                        InlineButton("✅ Остановить", callback_data=f"confirm:yes:{pending.token}"),
-                        InlineButton("❌ Оставить", callback_data=f"confirm:no:{pending.token}"),
+                        InlineButton(
+                            self.t(en="✅ Stop", ru="✅ Остановить"),
+                            callback_data=f"confirm:yes:{pending.token}",
+                        ),
+                        InlineButton(
+                            self.t(en="❌ Keep running", ru="❌ Оставить"),
+                            callback_data=f"confirm:no:{pending.token}",
+                        ),
                     ]
                 ],
             )
-        return OutgoingMessage(text="Неизвестная команда браузера.")
+        return OutgoingMessage(text=self.t(en="Unknown browser command.", ru="Неизвестная команда браузера."))
 
     async def invoke_tool(
         self, tool_name: str, arguments: dict[str, Any], *, chat_id: int, user_id: int
@@ -178,26 +209,46 @@ class BrowserSkill(BaseSkill):
         if tool_name == "open_gemini":
             return await self._launch_and_reply(
                 url=self.runtime.config.browser.gemini_url,
-                label="Gemini Web (ручной режим)",
+                label=self.t(en="Gemini Web (manual mode)", ru="Gemini Web (ручной режим)"),
             )
         if tool_name == "open_browser":
             raw_url = str(arguments.get("url", "")).strip()
             url = _validate_safe_url(raw_url) if raw_url else None
-            return await self._launch_and_reply(url=url, label="Управляемый браузер")
+            return await self._launch_and_reply(
+                url=url, label=self.t(en="Managed browser", ru="Управляемый браузер")
+            )
         raise NotImplementedError(tool_name)
 
     async def handle_callback(self, req: CallbackRequest) -> OutgoingMessage | None:
         assert self.runtime is not None and self._browser is not None
         if req.action == "extend":
-            minutes = int(req.payload) if req.payload.isdigit() else self.runtime.config.browser.idle_timeout_minutes
+            minutes = (
+                int(req.payload)
+                if req.payload.isdigit()
+                else self.runtime.config.browser.idle_timeout_minutes
+            )
             if not self._browser.get_state().running:
-                return OutgoingMessage(text="⚪ Управляемый браузер уже остановлен.")
+                return OutgoingMessage(
+                    text=self.t(
+                        en="⚪ Managed browser is already stopped.",
+                        ru="⚪ Управляемый браузер уже остановлен.",
+                    )
+                )
             self._browser.extend_session(minutes)
-            return OutgoingMessage(text=f"⏱ Сессия браузера продлена на {minutes} мин.")
+            return OutgoingMessage(
+                text=self.t(
+                    en=f"⏱ Browser session extended by {minutes} min.",
+                    ru=f"⏱ Сессия браузера продлена на {minutes} мин.",
+                )
+            )
         if req.action == "stop_now":
             stopped = await self._browser.stop()
             return OutgoingMessage(
-                text="✅ Управляемый браузер остановлен." if stopped else "⚪ Браузер уже остановлен."
+                text=(
+                    self.t(en="✅ Managed browser stopped.", ru="✅ Управляемый браузер остановлен.")
+                    if stopped
+                    else self.t(en="⚪ Browser is already stopped.", ru="⚪ Браузер уже остановлен.")
+                )
             )
         return None
 
@@ -206,21 +257,40 @@ class BrowserSkill(BaseSkill):
         try:
             state = await self._browser.launch(url=url)
         except Exception as exc:
-            return OutgoingMessage(text=f"❌ Не удалось запустить браузер: {exc}")
+            return OutgoingMessage(
+                text=self.t(
+                    en=f"❌ Failed to launch browser: {exc}",
+                    ru=f"❌ Не удалось запустить браузер: {exc}",
+                )
+            )
 
         cfg = self.runtime.config.browser
         timeout_min = cfg.idle_timeout_minutes
-        target_line = f"Открыто: {state.last_url}\n" if url else ""
-        text = (
-            f"🌐 {label} запущен (PID {state.pid}).\n"
-            f"{target_line}"
-            f"Автозавершение после {timeout_min} мин реального бездействия.\n\n"
-            f"Защищённый noVNC: {cfg.novnc_url}"
+        target_line = (
+            self.t(en=f"Opened: {state.last_url}\n", ru=f"Открыто: {state.last_url}\n")
+            if url
+            else ""
+        )
+        text = self.t(
+            en=(
+                f"🌐 {label} launched (PID {state.pid}).\n"
+                f"{target_line}"
+                f"Auto-shutdown after {timeout_min} min of real inactivity.\n\n"
+                f"Protected noVNC: {cfg.novnc_url}"
+            ),
+            ru=(
+                f"🌐 {label} запущен (PID {state.pid}).\n"
+                f"{target_line}"
+                f"Автозавершение после {timeout_min} мин реального бездействия.\n\n"
+                f"Защищённый noVNC: {cfg.novnc_url}"
+            ),
         )
         buttons = [
             [
-                InlineButton("🖥 Открыть noVNC", url=cfg.novnc_url),
-                InlineButton("⏱ +30 мин", callback_data="browser:extend:30"),
+                InlineButton(self.t(en="🖥 Open noVNC", ru="🖥 Открыть noVNC"), url=cfg.novnc_url),
+                InlineButton(
+                    self.t(en="⏱ +30 min", ru="⏱ +30 мин"), callback_data="browser:extend:30"
+                ),
             ]
         ]
         return OutgoingMessage(text=text, buttons=buttons)
@@ -246,8 +316,10 @@ class BrowserSkill(BaseSkill):
         if idle_s >= timeout_s:
             await self._browser.stop()
             await self.runtime.notifications.notify(
-                f"⚪ Управляемый браузер автоматически завершён после {cfg.idle_timeout_minutes} мин бездействия "
-                "(профиль и cookies сохранены).",
+                self.t(
+                    en=f"⚪ Managed browser automatically stopped after {cfg.idle_timeout_minutes} min of inactivity (profile & cookies preserved).",
+                    ru=f"⚪ Управляемый браузер автоматически завершён после {cfg.idle_timeout_minutes} мин бездействия (профиль и cookies сохранены).",
+                ),
                 priority=Priority.NORMAL,
             )
             return "auto_stopped"
@@ -256,12 +328,21 @@ class BrowserSkill(BaseSkill):
             state.warning_sent = True
             remain_min = max(1, int((timeout_s - idle_s) // 60))
             await self.runtime.notifications.notify(
-                f"⏳ Управляемый браузер неактивен и закроется примерно через {remain_min} мин.",
+                self.t(
+                    en=f"⏳ Managed browser is inactive and will close in ~{remain_min} min.",
+                    ru=f"⏳ Управляемый браузер неактивен и закроется примерно через {remain_min} мин.",
+                ),
                 priority=Priority.NORMAL,
                 buttons=[
                     [
-                        InlineButton("⏱ Продлить на 30 мин", callback_data="browser:extend:30"),
-                        InlineButton("🛑 Закрыть сейчас", callback_data="browser:stop_now:"),
+                        InlineButton(
+                            self.t(en="⏱ Extend 30 min", ru="⏱ Продлить на 30 мин"),
+                            callback_data="browser:extend:30",
+                        ),
+                        InlineButton(
+                            self.t(en="🛑 Close now", ru="🛑 Закрыть сейчас"),
+                            callback_data="browser:stop_now:",
+                        ),
                     ]
                 ],
             )

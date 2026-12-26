@@ -82,6 +82,7 @@ class AppConfig:
 
 @dataclass(slots=True)
 class TelegramConfig:
+    enabled: bool = True
     bot_token_env: str = "T3_COMPANION_TELEGRAM_TOKEN"
     bot_token_file: str = ""
     allowed_user_ids: list[int] = field(default_factory=list)
@@ -278,9 +279,28 @@ class NewsConfig:
 
 
 @dataclass(slots=True)
+class DiscordConfig:
+    enabled: bool = False
+    bot_token_env: str = "T3_COMPANION_DISCORD_TOKEN"
+    bot_token_file: str = ""
+    allowed_user_ids: list[int] = field(default_factory=list)
+    allowed_guild_ids: list[int] = field(default_factory=list)
+    guild_id_for_slash_sync: int = 0
+    notify_channel_id: int = 0
+    api_base_url: str = "https://discord.com/api/v10"
+    gateway_url: str = "wss://gateway.discord.gg/?v=10&encoding=json"
+    request_timeout_seconds: int = 25
+    enable_message_content_intent: bool = False
+
+    def get_bot_token(self) -> str:
+        return resolve_secret(self.bot_token_env, self.bot_token_file)
+
+
+@dataclass(slots=True)
 class CompanionConfig:
     app: AppConfig = field(default_factory=AppConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
+    discord: DiscordConfig = field(default_factory=DiscordConfig)
     notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
     monitor: MonitorConfig = field(default_factory=MonitorConfig)
     gmail: GmailConfig = field(default_factory=GmailConfig)
@@ -293,6 +313,8 @@ class CompanionConfig:
         """Validate all configuration invariants and security rules."""
         if self.app.environment not in {"development", "production"}:
             raise ConfigError("app.environment must be 'development' or 'production'")
+        if self.app.language not in {"en", "ru"}:
+            raise ConfigError("app.language must be 'en' or 'ru'")
         try:
             ZoneInfo(self.app.timezone)
         except ZoneInfoNotFoundError as exc:
@@ -300,48 +322,71 @@ class CompanionConfig:
         if self.app.confirmation_ttl_seconds < 10 or self.app.confirmation_ttl_seconds > 3600:
             raise ConfigError("app.confirmation_ttl_seconds must be between 10 and 3600")
 
-        if self.telegram.transport not in {"polling", "webhook", "dry_run"}:
-            raise ConfigError(
-                "telegram.transport must be one of 'polling', 'webhook', or 'dry_run'"
-            )
-        if not self.app.dry_run and self.telegram.transport != "dry_run":
-            if not self.telegram.allowed_user_ids:
-                raise ConfigError("telegram.allowed_user_ids must contain at least one user ID")
-            if any(not isinstance(uid, int) or uid <= 0 for uid in self.telegram.allowed_user_ids):
-                raise ConfigError("telegram.allowed_user_ids must contain positive integers only")
-        if not (1 <= self.telegram.poll_timeout_seconds <= 50):
-            raise ConfigError("telegram.poll_timeout_seconds must be in 1..50")
-        if self.telegram.request_timeout_seconds <= self.telegram.poll_timeout_seconds:
-            raise ConfigError(
-                "telegram.request_timeout_seconds must exceed telegram.poll_timeout_seconds"
-            )
-        if self.telegram.transport == "webhook":
-            if self.telegram.webhook_listen_host not in {"127.0.0.1", "::1", "localhost"}:
-                raise ConfigError(
-                    "telegram.webhook_listen_host must be loopback (127.0.0.1/::1); "
-                    "never bind webhook listener directly to public interfaces"
-                )
-            if not (1024 <= self.telegram.webhook_listen_port <= 65535):
-                raise ConfigError("telegram.webhook_listen_port must be in 1024..65535")
-            if not self.telegram.webhook_path.startswith("/"):
-                raise ConfigError("telegram.webhook_path must start with '/'")
-            if self.telegram.webhook_public_url:
-                parsed = urlparse(self.telegram.webhook_public_url)
-                if parsed.scheme != "https" or not parsed.netloc:
-                    raise ConfigError("telegram.webhook_public_url must be a valid https:// URL")
-                _validate_no_url_credentials(
-                    self.telegram.webhook_public_url, "telegram.webhook_public_url"
-                )
-            if require_secrets and not self.telegram.get_webhook_secret():
-                raise ConfigError(
-                    "Webhook transport requires webhook_secret_token_env or webhook_secret_token_file"
-                )
+        if not self.app.dry_run and not self.telegram.enabled and not self.discord.enabled:
+            raise ConfigError("At least one transport (telegram.enabled or discord.enabled) must be enabled")
 
-        if require_secrets and not self.app.dry_run and self.telegram.transport != "dry_run":
-            if not self.telegram.get_bot_token():
+        if self.telegram.enabled:
+            if self.telegram.transport not in {"polling", "webhook", "dry_run"}:
                 raise ConfigError(
-                    f"Missing Telegram bot token (set {self.telegram.bot_token_env} "
-                    "or telegram.bot_token_file)"
+                    "telegram.transport must be one of 'polling', 'webhook', or 'dry_run'"
+                )
+            if not self.app.dry_run and self.telegram.transport != "dry_run":
+                if not self.telegram.allowed_user_ids:
+                    raise ConfigError("telegram.allowed_user_ids must contain at least one user ID")
+                if any(not isinstance(uid, int) or uid <= 0 for uid in self.telegram.allowed_user_ids):
+                    raise ConfigError("telegram.allowed_user_ids must contain positive integers only")
+            if not (1 <= self.telegram.poll_timeout_seconds <= 50):
+                raise ConfigError("telegram.poll_timeout_seconds must be in 1..50")
+            if self.telegram.request_timeout_seconds <= self.telegram.poll_timeout_seconds:
+                raise ConfigError(
+                    "telegram.request_timeout_seconds must exceed telegram.poll_timeout_seconds"
+                )
+            if self.telegram.transport == "webhook":
+                if self.telegram.webhook_listen_host not in {"127.0.0.1", "::1", "localhost"}:
+                    raise ConfigError(
+                        "telegram.webhook_listen_host must be loopback (127.0.0.1/::1); "
+                        "never bind webhook listener directly to public interfaces"
+                    )
+                if not (1024 <= self.telegram.webhook_listen_port <= 65535):
+                    raise ConfigError("telegram.webhook_listen_port must be in 1024..65535")
+                if not self.telegram.webhook_path.startswith("/"):
+                    raise ConfigError("telegram.webhook_path must start with '/'")
+                if self.telegram.webhook_public_url:
+                    parsed = urlparse(self.telegram.webhook_public_url)
+                    if parsed.scheme != "https" or not parsed.netloc:
+                        raise ConfigError("telegram.webhook_public_url must be a valid https:// URL")
+                    _validate_no_url_credentials(
+                        self.telegram.webhook_public_url, "telegram.webhook_public_url"
+                    )
+                if require_secrets and not self.telegram.get_webhook_secret():
+                    raise ConfigError(
+                        "Webhook transport requires webhook_secret_token_env or webhook_secret_token_file"
+                    )
+
+            if require_secrets and not self.app.dry_run and self.telegram.transport != "dry_run":
+                if not self.telegram.get_bot_token():
+                    raise ConfigError(
+                        f"Missing Telegram bot token (set {self.telegram.bot_token_env} "
+                        "or telegram.bot_token_file)"
+                    )
+
+        if self.discord.enabled:
+            if not self.app.dry_run:
+                if not self.discord.allowed_user_ids:
+                    raise ConfigError("discord.allowed_user_ids must contain at least one Discord user ID")
+                if any(not isinstance(uid, int) or uid <= 0 for uid in self.discord.allowed_user_ids):
+                    raise ConfigError("discord.allowed_user_ids must contain positive integers only")
+            if any(not isinstance(gid, int) or gid <= 0 for gid in self.discord.allowed_guild_ids):
+                raise ConfigError("discord.allowed_guild_ids must contain positive integers only")
+            if self.discord.guild_id_for_slash_sync < 0 or self.discord.notify_channel_id < 0:
+                raise ConfigError("discord guild/channel IDs must be >= 0")
+            _validate_no_url_credentials(self.discord.api_base_url, "discord.api_base_url")
+            if self.discord.request_timeout_seconds < 5:
+                raise ConfigError("discord.request_timeout_seconds must be >= 5")
+            if require_secrets and not self.app.dry_run and not self.discord.get_bot_token():
+                raise ConfigError(
+                    f"Missing Discord bot token (set {self.discord.bot_token_env} "
+                    "or discord.bot_token_file)"
                 )
 
         _validate_hhmm(self.notifications.quiet_hours_start, "notifications.quiet_hours_start")
@@ -428,6 +473,8 @@ def load_config(path: str | Path, *, require_secrets: bool = False) -> Companion
         _apply_section(config.app, raw["app"], "app")
     if "telegram" in raw:
         _apply_section(config.telegram, raw["telegram"], "telegram")
+    if "discord" in raw:
+        _apply_section(config.discord, raw["discord"], "discord")
     if "notifications" in raw:
         _apply_section(config.notifications, raw["notifications"], "notifications")
     if "monitor" in raw:

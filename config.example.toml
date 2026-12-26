@@ -4,7 +4,7 @@
 [app]
 environment = "development"            # "development" | "production"
 timezone = "Europe/Berlin"             # Explicit IANA timezone (never guessed from VPS)
-language = "ru"                        # Bot UI language ("ru")
+language = "en"                        # Bot UI language: "en" | "ru" (switchable live via /settings lang)
 data_dir = "./data"                    # SQLite DB and local runtime state directory
 log_level = "INFO"                     # DEBUG | INFO | WARNING | ERROR
 log_file = ""                          # Optional path to rotating log file (empty = stdout only)
@@ -16,6 +16,7 @@ memory_enabled = true                  # Allow explicit user memory storage
 max_audit_entries = 5000               # Bounded audit log retention
 
 [telegram]
+enabled = true                         # Run Telegram alone, Discord alone, or both together
 # Provide bot token via env var or 0600 file (never hardcode here)
 bot_token_env = "T3_COMPANION_TELEGRAM_TOKEN"
 bot_token_file = ""
@@ -35,6 +36,19 @@ webhook_public_url = ""                # e.g. "https://bot.example.com/telegram/
 webhook_secret_token_env = "T3_COMPANION_WEBHOOK_SECRET"
 webhook_secret_token_file = ""
 webhook_max_body_bytes = 262144        # 256 KiB
+
+[discord]
+enabled = false                        # Opt-in Discord Gateway v10 transport (zero deps, zero open ports)
+bot_token_env = "T3_COMPANION_DISCORD_TOKEN"
+bot_token_file = ""
+allowed_user_ids = []                  # Mandatory Discord User Snowflake ID allowlist when enabled
+allowed_guild_ids = []                 # Empty = DM-only; add your private Server ID to use guild channels
+guild_id_for_slash_sync = 0            # Set to your private Server ID for instant /command sync (0 = global)
+notify_channel_id = 0                  # Optional private channel ID for alerts (0 = DM allowed users)
+api_base_url = "https://discord.com/api/v10"
+gateway_url = "wss://gateway.discord.gg/?v=10&encoding=json"
+request_timeout_seconds = 25
+enable_message_content_intent = false  # Not needed for Slash Commands & buttons
 
 [notifications]
 quiet_hours_enabled = false

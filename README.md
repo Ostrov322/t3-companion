@@ -2,7 +2,7 @@
 
 **A lightweight, security-hardened personal autonomous assistant for self-hosted [T3 Code](https://t3.codes) VPS environments.**
 
-`T3 Companion` runs 24/7 as a single zero-dependency Python 3.13 daemon (**~23 MiB PSS / ~34 MiB RSS**, **~0.005% idle CPU**), connects via Telegram (Long Polling or loopback Webhook), monitors your VPS accurately using Linux PSS metrics, reads and triages Gmail read-only, launches Firefox on Demand behind your existing protected noVNC gateway, tracks T3 Code agents/threads through the official CLI, and optionally routes natural-language requests through an isolated `AIRouter`.
+`T3 Companion` runs 24/7 as a single zero-dependency Python 3.13 daemon (**~23 MiB PSS / ~34 MiB RSS**, **~0.005% idle CPU**), connects via **Telegram** (Long Polling or loopback Webhook) and/or **Discord** (outbound Gateway v10 with native Slash Commands & buttons), supports live **English / Russian** UI switching (`/settings lang en|ru`), monitors your VPS accurately using Linux PSS metrics, reads and triages Gmail read-only, launches Firefox on Demand behind your existing protected noVNC gateway, tracks T3 Code agents/threads through the official CLI, and optionally routes natural-language requests through an isolated `AIRouter`.
 
 ---
 
@@ -19,7 +19,8 @@
 
 ```mermaid
 flowchart TB
-    TG["Telegram Bot API\n(Long Polling or Loopback Webhook)"] --> Engine["CompanionEngine\n(Allowlist + Dedup + Routing)"]
+    TG["Telegram Bot API\n(Long Polling or Loopback Webhook)"] --> Engine["CompanionEngine\n(Multi-Channel Auth + Dedup + EN/RU)"]
+    DC["Discord Gateway v10\n(Zero-Dep Stdlib WS + Slash Commands)"] --> Engine
     Engine --> Perms["PermissionManager\n(READ / ACTION / CONFIRM / DENY)"]
     Engine --> Store["SQLite + FTS5\n(WAL, Migrations, Redacted Audit)"]
     Engine --> Sched["Persistent Scheduler\n(Explicit IANA TZ + Backoff)"]
@@ -72,7 +73,7 @@ Measured on Debian 13 (Linux 6.12, Python 3.13.5, 4 vCPU, 8 GiB RAM) via `PYTHON
 | `/unsub <@handle\|url\|name>` | `ACTION` | Unsubscribe from an X author or RSS feed (takes effect immediately without restarting) |
 | `/remind <when> <text>` | `ACTION` | Persistent one-shot reminder (`30m`, `3d`, `tomorrow 10:00`, `YYYY-MM-DD HH:MM`) |
 | `/tasks` | `READ` | Active reminders and background schedules with cancel buttons |
-| `/settings` | `ACTION` | Timezone, global mute, quiet hours, memory toggle, non-secret JSON export |
+| `/settings` | `ACTION` | Live EN/RU language toggle, timezone, global mute, quiet hours, memory toggle, non-secret JSON export |
 | `/mute [project]` | `ACTION` | Globally mute all proactive notifications, or mute T3 Code alerts for a specific project |
 | `/unmute [project]` | `ACTION` | Re-enable global notifications or a muted T3 Code project (also toggleable via inline buttons in `/projects`) |
 | `/memory` | `ACTION` / `CONFIRM` | Explicit user memory (`list`, `add`, `search` via FTS5, `delete`, `clear`, `export`) |

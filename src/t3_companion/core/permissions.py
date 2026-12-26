@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from t3_companion.core.i18n import Lang, tr
 from t3_companion.core.storage import SQLiteStorage
 from t3_companion.core.types import OutgoingMessage, PermissionLevel
 
@@ -109,17 +110,26 @@ class PermissionManager:
         return pending
 
     async def consume_confirmation(
-        self, *, token: str, user_id: int, chat_id: int, approved: bool
+        self,
+        *,
+        token: str,
+        user_id: int,
+        chat_id: int,
+        approved: bool,
+        lang: Lang = "ru",
     ) -> OutgoingMessage:
         """Validate, consume (single-use), and optionally execute a pending confirmation."""
         self.prune_expired()
         pending = self._pending.pop(token, None)
         if pending is None:
             return OutgoingMessage(
-                text="⏳ Запрос на подтверждение истёк или уже был использован."
+                text=tr(
+                    lang,
+                    en="⏳ Confirmation request has expired or was already used.",
+                    ru="⏳ Запрос на подтверждение истёк или уже был использован.",
+                )
             )
         if pending.user_id != user_id or pending.chat_id != chat_id:
-            # Put back only if still valid — actually safest to invalidate on cross-user tampering
             self._storage.record_audit(
                 user_id=user_id,
                 action=pending.action,
@@ -127,7 +137,13 @@ class PermissionManager:
                 outcome="tamper_rejected",
                 details={"expected_user": pending.user_id},
             )
-            return OutgoingMessage(text="⛔ Ошибка проверки владельца подтверждения.")
+            return OutgoingMessage(
+                text=tr(
+                    lang,
+                    en="⛔ Confirmation ownership check failed.",
+                    ru="⛔ Ошибка проверки владельца подтверждения.",
+                )
+            )
 
         if time.monotonic() > pending.expires_at:
             self._storage.record_audit(
@@ -136,7 +152,13 @@ class PermissionManager:
                 permission=PermissionLevel.CONFIRM.value,
                 outcome="expired",
             )
-            return OutgoingMessage(text="⏳ Срок действия подтверждения истёк.")
+            return OutgoingMessage(
+                text=tr(
+                    lang,
+                    en="⏳ Confirmation request has expired.",
+                    ru="⏳ Срок действия подтверждения истёк.",
+                )
+            )
 
         if not approved:
             self._storage.record_audit(
@@ -145,7 +167,13 @@ class PermissionManager:
                 permission=PermissionLevel.CONFIRM.value,
                 outcome="cancelled",
             )
-            return OutgoingMessage(text=f"❌ Действие отменено: {pending.description}")
+            return OutgoingMessage(
+                text=tr(
+                    lang,
+                    en=f"❌ Action cancelled: {pending.description}",
+                    ru=f"❌ Действие отменено: {pending.description}",
+                )
+            )
 
         self._storage.record_audit(
             user_id=user_id,

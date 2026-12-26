@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from t3_companion.core.i18n import Lang, resolve_lang, tr
 from t3_companion.core.types import CommandSpec, HealthStatus, OutgoingMessage, ToolSpec
 
 if TYPE_CHECKING:
@@ -65,6 +66,15 @@ class BaseSkill(ABC):
 
     def __init__(self) -> None:
         self.runtime: SkillRuntime | None = None
+
+    @property
+    def lang(self) -> Lang:
+        if self.runtime is None:
+            return "en"
+        return resolve_lang(self.runtime.storage, self.runtime.config)
+
+    def t(self, *, en: str, ru: str) -> str:
+        return tr(self.lang, en=en, ru=ru)
 
     @property
     def commands(self) -> list[CommandSpec]:

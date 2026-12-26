@@ -1,4 +1,4 @@
-"""Phase 4 T3 Code read-only integration skill: /projects, /threads, /agents, and status alerts."""
+"""Phase 4 T3 Code read-only integration skill: /projects, /threads, /agents, per-project mute (EN/RU)."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ class T3CodeSkill(BaseSkill):
     """Strictly read-only T3 Code skill backed by the official T3 CLI adapter."""
 
     name = "t3_code"
-    description = "Read-only мониторинг проектов, тредов и агентов T3 Code"
+    description = "Read-only T3 Code projects, threads, agents, and completion notifications"
 
     def __init__(self, adapter: T3CodeAdapterProtocol | None = None) -> None:
         super().__init__()
@@ -52,9 +52,13 @@ class T3CodeSkill(BaseSkill):
     @property
     def commands(self) -> list[CommandSpec]:
         return [
-            CommandSpec("projects", "Подключённые проекты T3 Code", PermissionLevel.READ),
-            CommandSpec("threads", "Последние треды T3 Code", PermissionLevel.READ),
-            CommandSpec("agents", "Активные и ожидающие ответа агенты T3 Code", PermissionLevel.READ),
+            CommandSpec(
+                "projects",
+                "Configured T3 Code projects and per-project mute toggles",
+                PermissionLevel.READ,
+            ),
+            CommandSpec("threads", "Recent T3 Code threads", PermissionLevel.READ),
+            CommandSpec("agents", "Active and waiting T3 Code agents", PermissionLevel.READ),
         ]
 
     @property
@@ -92,7 +96,7 @@ class T3CodeSkill(BaseSkill):
             return await self.render_threads()
         if req.command == "agents":
             return await self.render_agents()
-        return OutgoingMessage(text="Неизвестная команда T3 Code.")
+        return OutgoingMessage(text=self.t(en="Unknown T3 Code command.", ru="Неизвестная команда T3 Code."))
 
     async def invoke_tool(
         self, tool_name: str, arguments: dict[str, Any], *, chat_id: int, user_id: int
@@ -145,7 +149,12 @@ class T3CodeSkill(BaseSkill):
             was_muted = self.is_project_muted(proj_name)
             updated = self.set_project_muted(proj_name, muted=not was_muted)
             if updated is None:
-                return OutgoingMessage(text=f"❓ Проект «{proj_name}» не найден в конфигурации.")
+                return OutgoingMessage(
+                    text=self.t(
+                        en=f"❓ Project '{proj_name}' was not found in configuration.",
+                        ru=f"❓ Проект «{proj_name}» не найден в конфигурации.",
+                    )
+                )
             return await self.render_projects()
         return None
 
@@ -154,33 +163,72 @@ class T3CodeSkill(BaseSkill):
         info = await self._adapter.get_service_info()
         projects = self._adapter.configured_projects()
         global_on = self.runtime.notifications.is_notifications_enabled()
+        cli_badge = (
+            self.t(en="🟢 available", ru="🟢 доступен")
+            if info.available
+            else self.t(en="🔴 unavailable", ru="🔴 недоступен")
+        )
         lines = [
-            f"📁 Проекты T3 Code ({info.version}, CLI: {'🟢 доступен' if info.available else '🔴 недоступен'})",
-            f"Общие уведомления: {'🔔 ВКЛ' if global_on else '🔕 ВЫКЛ (/unmute)'}\n",
+            self.t(
+                en=f"📁 T3 Code Projects ({info.version}, CLI: {cli_badge})",
+                ru=f"📁 Проекты T3 Code ({info.version}, CLI: {cli_badge})",
+            ),
+            self.t(
+                en=f"Global notifications: {'🔔 ON' if global_on else '🔕 MUTED (/unmute)'}\n",
+                ru=f"Общие уведомления: {'🔔 ВКЛ' if global_on else '🔕 ВЫКЛ (/unmute)'}\n",
+            ),
         ]
         buttons: list[list[InlineButton]] = []
         if not projects:
-            lines.append("Проекты не настроены. Добавьте [[t3_code.projects]] в config.toml.")
+            lines.append(
+                self.t(
+                    en="No projects configured. Add [[t3_code.projects]] in config.toml.",
+                    ru="Проекты не настроены. Добавьте [[t3_code.projects]] в config.toml.",
+                )
+            )
         else:
             for p in projects:
                 muted = self.is_project_muted(p.name)
-                bell = "🔕 заглушен" if muted else "🔔 уведомления вкл"
+                bell = (
+                    self.t(en="🔕 muted", ru="🔕 заглушен")
+                    if muted
+                    else self.t(en="🔔 alerts on", ru="🔔 уведомления вкл")
+                )
                 lines.append(f"• {p.name} ({bell}) — {p.path}")
-                if len(buttons) < 8:
-                    btn_label = f"🔔 Включить {p.name}" if muted else f"🔕 Заглушить {p.name}"
+                if len(buttons) < 5:
+                    btn_label = (
+                        self.t(en=f"🔔 Unmute {p.name}", ru=f"🔔 Включить {p.name}")
+                        if muted
+                        else self.t(en=f"🔕 Mute {p.name}", ru=f"🔕 Заглушить {p.name}")
+                    )
                     buttons.append(
                         [InlineButton(btn_label, callback_data=f"t3_code:toggle_mute:{p.name}")]
                     )
-            lines.append("\nБыстрое управление: /mute <проект>, /unmute <проект>, /mute (все)")
+            lines.append(
+                self.t(
+                    en="\nQuick commands: /mute <project>, /unmute <project>, /mute (all)",
+                    ru="\nБыстрое управление: /mute <проект>, /unmute <проект>, /mute (все)",
+                )
+            )
         return OutgoingMessage(text="\n".join(lines), buttons=buttons)
 
     async def render_threads(self, limit: int = 8) -> OutgoingMessage:
         assert self._adapter is not None
         threads = await self._adapter.list_all_threads(limit_per_project=limit)
         if not threads:
-            return OutgoingMessage(text="📭 Треды T3 Code не найдены (или проекты не настроены).")
+            return OutgoingMessage(
+                text=self.t(
+                    en="📭 No T3 Code threads found (or no projects configured).",
+                    ru="📭 Треды T3 Code не найдены (или проекты не настроены).",
+                )
+            )
 
-        lines = ["🧵 Последние треды T3 Code (read-only):\n"]
+        lines = [
+            self.t(
+                en="🧵 Recent T3 Code Threads (read-only):\n",
+                ru="🧵 Последние треды T3 Code (read-only):\n",
+            )
+        ]
         buttons: list[list[InlineButton]] = []
         for t in threads[:limit]:
             icon = _status_icon(t.status)
@@ -197,27 +245,36 @@ class T3CodeSkill(BaseSkill):
         waiting = [t for t in threads if t.status == "waiting" or t.blocked_on_wait]
         recent_done = [t for t in threads if t.status in {"completed", "failed"}][:3]
 
-        lines = ["🤖 Агенты T3 Code\n"]
+        lines = [self.t(en="🤖 T3 Code Agents\n", ru="🤖 Агенты T3 Code\n")]
         buttons: list[list[InlineButton]] = []
 
         if active:
-            lines.append(f"🟢 Активные ({len(active)}):")
+            lines.append(
+                self.t(en=f"🟢 Active ({len(active)}):", ru=f"🟢 Активные ({len(active)}):")
+            )
             for t in active:
                 lines.append(f"• [{t.project_name}] {t.title} ({t.status}, {t.model or t.provider})")
                 if t.link and len(buttons) < 5:
                     buttons.append([InlineButton(f"🔗 {t.title[:28]}", url=t.link)])
         else:
-            lines.append("⚪ Сейчас активных агентов нет.")
+            lines.append(
+                self.t(en="⚪ No active agents right now.", ru="⚪ Сейчас активных агентов нет.")
+            )
 
         if waiting:
-            lines.append(f"\n❓ Ожидают ответа ({len(waiting)}):")
+            lines.append(
+                self.t(
+                    en=f"\n❓ Waiting for input ({len(waiting)}):",
+                    ru=f"\n❓ Ожидают ответа ({len(waiting)}):",
+                )
+            )
             for t in waiting:
                 lines.append(f"• [{t.project_name}] {t.title}")
-                if t.link and len(buttons) < 6:
+                if t.link and len(buttons) < 5:
                     buttons.append([InlineButton(f"❓ {t.title[:28]}", url=t.link)])
 
         if recent_done:
-            lines.append("\n📌 Недавно завершённые:")
+            lines.append(self.t(en="\n📌 Recently finished:", ru="\n📌 Недавно завершённые:"))
             for t in recent_done:
                 lines.append(f"• {_status_icon(t.status)} [{t.project_name}] {t.title} ({t.status})")
 
@@ -246,7 +303,7 @@ class T3CodeSkill(BaseSkill):
                 updated_at=t.updated_at,
             )
             if old_status is None:
-                continue  # Baseline capture — do not spam on first observation
+                continue
             status_changed = old_status != t.status and t.status in _NOTIFY_STATUSES
             fast_turn_finished = (
                 t.status in {"completed", "failed", "waiting"}
@@ -257,13 +314,20 @@ class T3CodeSkill(BaseSkill):
                 if self.is_project_muted(t.project_name):
                     continue
                 label = {
-                    "completed": "✅ Агент завершил задачу",
-                    "failed": "🔴 Задача агента завершилась с ошибкой",
-                    "waiting": "❓ Агент ожидает вашего ответа",
-                    "interrupted": "🟠 Задача агента прервана",
-                }.get(t.status, f"ℹ️ Статус изменён: {t.status}")
+                    "completed": self.t(en="✅ Agent finished task", ru="✅ Агент завершил задачу"),
+                    "failed": self.t(en="🔴 Agent task failed", ru="🔴 Задача агента завершилась с ошибкой"),
+                    "waiting": self.t(en="❓ Agent is waiting for your reply", ru="❓ Агент ожидает вашего ответа"),
+                    "interrupted": self.t(en="🟠 Agent task interrupted", ru="🟠 Задача агента прервана"),
+                }.get(
+                    t.status,
+                    self.t(en=f"ℹ️ Status changed: {t.status}", ru=f"ℹ️ Статус изменён: {t.status}"),
+                )
                 prio = Priority.HIGH if t.status in {"failed", "waiting"} else Priority.NORMAL
-                btns = [[InlineButton("🔗 Открыть тред", url=t.link)]] if t.link else []
+                btns = (
+                    [[InlineButton(self.t(en="🔗 Open thread", ru="🔗 Открыть тред"), url=t.link)]]
+                    if t.link
+                    else []
+                )
                 await self.runtime.notifications.notify(
                     f"{label}\n[{t.project_name}] {t.title}",
                     priority=prio,

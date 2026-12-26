@@ -52,7 +52,7 @@ class OutgoingMessage:
 
 @dataclass(slots=True, frozen=True)
 class IncomingMessage:
-    """Normalized incoming Telegram text message."""
+    """Normalized incoming text message (Telegram or Discord)."""
 
     message_id: int
     chat_id: int
@@ -61,11 +61,14 @@ class IncomingMessage:
     username: str
     text: str
     date: int
+    guild_id: int | None = None
+    interaction_id: str = ""
+    interaction_token: str = ""
 
 
 @dataclass(slots=True, frozen=True)
 class IncomingCallback:
-    """Normalized incoming Telegram callback query from an inline button."""
+    """Normalized incoming button/component callback (Telegram or Discord)."""
 
     callback_id: str
     chat_id: int
@@ -74,15 +77,18 @@ class IncomingCallback:
     user_id: int
     username: str
     data: str
+    guild_id: int | None = None
+    interaction_token: str = ""
 
 
 @dataclass(slots=True, frozen=True)
 class IncomingUpdate:
-    """Normalized Telegram Update envelope."""
+    """Normalized inbound update envelope across transports."""
 
     update_id: int
     message: IncomingMessage | None = None
     callback: IncomingCallback | None = None
+    channel: str = "telegram"
 
 
 @dataclass(slots=True, frozen=True)

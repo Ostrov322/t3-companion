@@ -69,7 +69,29 @@ chmod 600 secrets.env
 
 ---
 
-## 3. Gmail OAuth 2.0 Setup (Strictly Read-Only)
+## 3. Optional: Discord Bot Setup (Zero Dependencies, Zero Open Ports)
+
+You can run Discord **instead of** Telegram (`telegram.enabled = false`, `discord.enabled = true`) or **alongside** Telegram in the same process.
+
+1. Open [Discord Developer Portal](https://discord.com/developers/applications) → **New Application** (e.g., `T3 Companion`).
+2. Under **Bot** → click **Reset Token**, copy the Bot Token, and save it to `secrets/discord_bot_token` (`chmod 600`) or `T3_COMPANION_DISCORD_TOKEN` in `secrets.env`.
+3. Enable **Developer Mode** in Discord (*Settings → Advanced*), then right-click your profile → **Copy User ID**.
+4. Invite the bot to a private personal server via **OAuth2 → URL Generator** with scopes `bot` + `applications.commands` (permissions: `Send Messages`, `Read Message History`).
+5. In `config.toml`:
+   ```toml
+   [discord]
+   enabled = true
+   bot_token_file = "/path/to/secrets/discord_bot_token"
+   allowed_user_ids = [123456789012345678]
+   allowed_guild_ids = [987654321098765432]       # Empty = DM-only
+   guild_id_for_slash_sync = 987654321098765432   # Instant /slash-command registration
+   notify_channel_id = 0                          # 0 = DM, or set a private channel ID
+   ```
+6. Restart `t3-companion` — all `/slash` commands and interactive buttons register automatically without requiring the privileged `MESSAGE_CONTENT` intent.
+
+---
+
+## 4. Gmail OAuth 2.0 Setup (Strictly Read-Only)
 
 1. Open Google Cloud Console -> Create/select a project -> Enable **Gmail API**.
 2. Configure OAuth Consent Screen (**External** -> Testing mode, add your Gmail address as a Test User) with scope:

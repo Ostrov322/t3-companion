@@ -1,4 +1,4 @@
-"""Reminders and scheduled tasks skill: /remind and /tasks."""
+"""Reminders and scheduled tasks skill: /remind and /tasks (EN/RU)."""
 
 from __future__ import annotations
 
@@ -19,19 +19,17 @@ from t3_companion.core.types import (
     ToolSpec,
 )
 
-_RELATIVE_RE = re.compile(r"^(?:in\s+)?(\d+)\s*(s|sec|m|min|h|hr|d|day|с|сек|м|мин|ч|д)\b(.*)$", re.IGNORECASE)
+_RELATIVE_RE = re.compile(
+    r"^(?:in\s+)?(\d+)\s*(s|sec|m|min|h|hr|d|day|с|сек|м|мин|ч|д)\b(.*)$", re.IGNORECASE
+)
 _TOMORROW_RE = re.compile(r"^(?:tomorrow|завтра)(?:\s+(\d{1,2}):(\d{2}))?\s+(.+)$", re.IGNORECASE)
 _ISO_DT_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+(\d{1,2}):(\d{2})\s+(.+)$")
 
 
-def parse_reminder_spec(raw: str, tz: ZoneInfo, now_ts: float | None = None) -> tuple[float, str] | None:
-    """Parse reminder argument string into (due_epoch, reminder_text).
-
-    Supported formats:
-    - `10m Проверить сборку` / `2h Позвонить` / `3d Проверить оплату`
-    - `завтра 10:00 Проверить оплату сервера` / `tomorrow 09:30 Check billing`
-    - `2026-12-28 14:00 Встреча`
-    """
+def parse_reminder_spec(
+    raw: str, tz: ZoneInfo, now_ts: float | None = None
+) -> tuple[float, str] | None:
+    """Parse reminder argument string into (due_epoch, reminder_text)."""
     text = raw.strip()
     if not text:
         return None
@@ -94,18 +92,18 @@ class RemindersSkill(BaseSkill):
     """Creates, lists, cancels, and fires persistent reminders."""
 
     name = "reminders"
-    description = "Однократные напоминания и список активных задач планировщика"
+    description = "One-shot reminders and active scheduler jobs"
 
     @property
     def commands(self) -> list[CommandSpec]:
         return [
             CommandSpec(
                 "remind",
-                "Создать напоминание",
+                "Create a persistent reminder",
                 PermissionLevel.ACTION,
-                usage="/remind <10m|2h|3d|завтра 10:00|YYYY-MM-DD HH:MM> <текст>",
+                usage="<10m|2h|3d|tomorrow 10:00|YYYY-MM-DD HH:MM> <text>",
             ),
-            CommandSpec("tasks", "Текущие напоминания и запланированные задачи", PermissionLevel.READ),
+            CommandSpec("tasks", "List active reminders and scheduled jobs", PermissionLevel.READ),
         ]
 
     @property
@@ -118,7 +116,7 @@ class RemindersSkill(BaseSkill):
                 parameters_schema={
                     "type": "object",
                     "properties": {
-                        "when": {"type": "string", "description": "e.g. '30m', '3d', 'завтра 10:00'"},
+                        "when": {"type": "string", "description": "e.g. '30m', '3d', 'tomorrow 10:00'"},
                         "text": {"type": "string", "description": "Reminder message"},
                     },
                     "required": ["when", "text"],
@@ -145,7 +143,7 @@ class RemindersSkill(BaseSkill):
             return self._create_reminder(req.args_text, chat_id=req.chat_id, user_id=req.user_id)
         if req.command == "tasks":
             return self._list_tasks()
-        return OutgoingMessage(text="Неизвестная команда напоминаний.")
+        return OutgoingMessage(text=self.t(en="Unknown reminders command.", ru="Неизвестная команда напоминаний."))
 
     async def handle_callback(self, req: CallbackRequest) -> OutgoingMessage | None:
         assert self.runtime is not None
@@ -153,10 +151,20 @@ class RemindersSkill(BaseSkill):
             rem_id = int(req.payload)
             rem = self.runtime.storage.get_reminder(rem_id)
             if rem is None or rem.status != "pending":
-                return OutgoingMessage(text=f"Напоминание #{rem_id} уже выполнено или отменено.")
+                return OutgoingMessage(
+                    text=self.t(
+                        en=f"Reminder #{rem_id} was already fired or cancelled.",
+                        ru=f"Напоминание #{rem_id} уже выполнено или отменено.",
+                    )
+                )
             self.runtime.scheduler.cancel_job(rem.job_id)
             self.runtime.storage.update_reminder_status(rem_id, "cancelled")
-            return OutgoingMessage(text=f"❌ Напоминание #{rem_id} отменено: {rem.text}")
+            return OutgoingMessage(
+                text=self.t(
+                    en=f"❌ Reminder #{rem_id} cancelled: {rem.text}",
+                    ru=f"❌ Напоминание #{rem_id} отменено: {rem.text}",
+                )
+            )
         return None
 
     async def invoke_tool(
@@ -176,13 +184,23 @@ class RemindersSkill(BaseSkill):
         parsed = parse_reminder_spec(raw_spec, tz)
         if parsed is None:
             return OutgoingMessage(
-                text=(
-                    "⏰ Не удалось распознать время напоминания.\n\n"
-                    "Примеры:\n"
-                    "• /remind 30m Проверить деплой\n"
-                    "• /remind 3d Проверить оплату сервера\n"
-                    "• /remind завтра 10:00 Проверить статус заявки\n"
-                    "• /remind 2026-12-28 14:00 Созвон"
+                text=self.t(
+                    en=(
+                        "⏰ Could not parse reminder time.\n\n"
+                        "Examples:\n"
+                        "• /remind 30m Check deployment\n"
+                        "• /remind 3d Check VPS invoice\n"
+                        "• /remind tomorrow 10:00 Review application\n"
+                        "• /remind 2026-12-28 14:00 Sync call"
+                    ),
+                    ru=(
+                        "⏰ Не удалось распознать время напоминания.\n\n"
+                        "Примеры:\n"
+                        "• /remind 30m Проверить деплой\n"
+                        "• /remind 3d Проверить оплату сервера\n"
+                        "• /remind завтра 10:00 Проверить статус заявки\n"
+                        "• /remind 2026-12-28 14:00 Созвон"
+                    ),
                 )
             )
         due_at, text = parsed
@@ -198,9 +216,17 @@ class RemindersSkill(BaseSkill):
         )
         due_str = datetime.fromtimestamp(due_at, tz=tz).strftime("%Y-%m-%d %H:%M (%Z)")
         return OutgoingMessage(
-            text=f"✅ Напоминание #{reminder.id} создано на {due_str}:\n«{text}»",
+            text=self.t(
+                en=f"✅ Reminder #{reminder.id} set for {due_str}:\n“{text}”",
+                ru=f"✅ Напоминание #{reminder.id} создано на {due_str}:\n«{text}»",
+            ),
             buttons=[
-                [InlineButton("🗑 Отменить", callback_data=f"reminders:cancel:{reminder.id}")]
+                [
+                    InlineButton(
+                        self.t(en="🗑 Cancel", ru="🗑 Отменить"),
+                        callback_data=f"reminders:cancel:{reminder.id}",
+                    )
+                ]
             ],
         )
 
@@ -211,27 +237,44 @@ class RemindersSkill(BaseSkill):
         jobs = self.runtime.scheduler.list_jobs()
         bg_jobs = [j for j in jobs if not j.id.startswith("rem:")]
 
-        lines: list[str] = ["📋 Текущие задачи и напоминания\n"]
+        lines: list[str] = [
+            self.t(en="📋 Active Tasks & Reminders\n", ru="📋 Текущие задачи и напоминания\n")
+        ]
         buttons: list[list[InlineButton]] = []
 
         if reminders:
-            lines.append("⏰ Напоминания:")
+            lines.append(self.t(en="⏰ Reminders:", ru="⏰ Напоминания:"))
             for r in reminders[:10]:
                 due_str = datetime.fromtimestamp(r.due_at, tz=tz).strftime("%Y-%m-%d %H:%M")
                 lines.append(f"• #{r.id} [{due_str}] {r.text}")
                 buttons.append(
-                    [InlineButton(f"❌ Отменить #{r.id}", callback_data=f"reminders:cancel:{r.id}")]
+                    [
+                        InlineButton(
+                            self.t(en=f"❌ Cancel #{r.id}", ru=f"❌ Отменить #{r.id}"),
+                            callback_data=f"reminders:cancel:{r.id}",
+                        )
+                    ]
                 )
         else:
-            lines.append("⏰ Активных напоминаний нет.")
+            lines.append(self.t(en="⏰ No active reminders.", ru="⏰ Активных напоминаний нет."))
 
         if bg_jobs:
-            lines.append("\n🔁 Фоновые расписания:")
+            lines.append(self.t(en="\n🔁 Background schedules:", ru="\n🔁 Фоновые расписания:"))
             for j in bg_jobs:
                 next_str = datetime.fromtimestamp(j.next_run_at, tz=tz).strftime("%Y-%m-%d %H:%M")
-                lines.append(f"• {j.id} ({j.kind}) → след. запуск {next_str}")
+                lines.append(
+                    self.t(
+                        en=f"• {j.id} ({j.kind}) → next run {next_str}",
+                        ru=f"• {j.id} ({j.kind}) → след. запуск {next_str}",
+                    )
+                )
         else:
-            lines.append("\n🔁 Фоновые расписания не активированы.")
+            lines.append(
+                self.t(
+                    en="\n🔁 No background schedules active.",
+                    ru="\n🔁 Фоновые расписания не активированы.",
+                )
+            )
 
         return OutgoingMessage(text="\n".join(lines), buttons=buttons)
 
@@ -241,7 +284,7 @@ class RemindersSkill(BaseSkill):
         chat_id = int(payload.get("chat_id", 0))
         text = str(payload.get("text", ""))
         await self.runtime.notifications.notify(
-            f"⏰ Напоминание:\n{text}",
+            self.t(en=f"⏰ Reminder:\n{text}", ru=f"⏰ Напоминание:\n{text}"),
             priority=Priority.HIGH,
             chat_id=chat_id if chat_id else None,
         )
