@@ -219,6 +219,67 @@ class NewsSkillTests(unittest.IsolatedAsyncioTestCase):
             await engine.stop()
             engine.storage.close()
 
+    async def test_dynamic_subscribe_list_and_unsubscribe_commands(self) -> None:
+        cfg = CompanionConfig()
+        cfg.app.dry_run = True
+        cfg.app.data_dir = ":memory:"
+        cfg.telegram.transport = "dry_run"
+        cfg.telegram.allowed_user_ids = [1001]
+        cfg.news.enabled = False  # Subscriptions must work even before enabling news billing
+        cfg.news.x_handles = ["OpenAI"]
+
+        engine = build_engine_from_config(cfg)
+        await engine.start()
+        try:
+            assert isinstance(engine.transport, DryRunTransport)
+            assert isinstance(engine.bot_client, DryRunBotClient)
+
+            # /news @elonmusk subscribes dynamically
+            await engine.transport.inject_text("/news @elonmusk", user_id=1001, chat_id=1001)
+            sub_reply = engine.bot_client.sent[-1].message.text
+            self.assertIn("@elonmusk", sub_reply)
+            self.assertIn("Подписка добавлена", sub_reply)
+
+            # Invalid handle rejected cleanly
+            await engine.transport.inject_text("/news @bad!handle", user_id=1001, chat_id=1001)
+            self.assertIn("Некорректный", engine.bot_client.sent[-1].message.text)
+
+            # Add an RSS feed dynamically
+            await engine.transport.inject_text(
+                "/news add https://example.com/ai.xml AI Blog", user_id=1001, chat_id=1001
+            )
+            self.assertIn("AI Blog", engine.bot_client.sent[-1].message.text)
+
+            # /subs lists both config and dynamic subscriptions
+            await engine.transport.inject_text("/subs", user_id=1001, chat_id=1001)
+            subs_text = engine.bot_client.sent[-1].message.text
+            self.assertIn("@OpenAI", subs_text)
+            self.assertIn("@elonmusk", subs_text)
+            self.assertIn("AI Blog", subs_text)
+
+            # /unsub removes even a config-defined handle without touching config.toml
+            await engine.transport.inject_text("/unsub @OpenAI", user_id=1001, chat_id=1001)
+            self.assertIn("Отписал от 𝕏 @OpenAI", engine.bot_client.sent[-1].message.text)
+
+            # Inline button callback unsubscribes @elonmusk
+            await engine.transport.inject_callback(
+                "news:unsub_x:elonmusk", user_id=1001, chat_id=1001
+            )
+            self.assertIn("Отписал от 𝕏 @elonmusk", engine.bot_client.sent[-1].message.text)
+
+            # /unsub removes RSS feed by name
+            await engine.transport.inject_text("/unsub AI Blog", user_id=1001, chat_id=1001)
+            self.assertIn("Отписал от RSS-фида", engine.bot_client.sent[-1].message.text)
+
+            # /subs now shows empty lists
+            await engine.transport.inject_text("/subs", user_id=1001, chat_id=1001)
+            final_subs = engine.bot_client.sent[-1].message.text
+            self.assertIn("Подписок на авторов X нет", final_subs)
+            self.assertIn("RSS-фиды не добавлены", final_subs)
+        finally:
+            await engine.stop()
+            engine.storage.close()
+
 
 if __name__ == "__main__":
     unittest.main()

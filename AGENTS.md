@@ -49,7 +49,7 @@ src/t3_companion/
     ├── gmail_skill.py       # /mail /digest /unread + daily digest + inline triage
     ├── browser_skill.py     # /browser /gemini /stopbrowser + inactivity watcher
     ├── t3_code_skill.py     # /projects /threads /agents + status transition alerts
-    └── news_skill.py        # /news [all|rss|x] + opt-in daily AI news digest
+    └── news_skill.py        # /news [@handle|all|rss|x], /subs, /unsub + opt-in daily AI news digest
 ```
 
 ---

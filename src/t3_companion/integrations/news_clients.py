@@ -53,7 +53,11 @@ class XAPIClientProtocol(Protocol):
     def is_configured(self) -> bool: ...
 
     async def fetch_latest_posts(
-        self, storage: SQLiteStorage, *, day_utc: str | None = None
+        self,
+        storage: SQLiteStorage,
+        *,
+        handles: list[str] | None = None,
+        day_utc: str | None = None,
     ) -> tuple[list[NewsItem], int]: ...
 
 
@@ -264,11 +268,7 @@ class OfficialXAPIClient:
         self._ssl_ctx = ssl.create_default_context()
 
     def is_configured(self) -> bool:
-        return (
-            self._config.x_api_enabled
-            and bool(self._config.x_handles)
-            and bool(self._config.get_x_bearer_token())
-        )
+        return self._config.x_api_enabled and bool(self._config.get_x_bearer_token())
 
     def _api_get_sync(self, path: str, params: dict[str, str] | None = None) -> dict[str, Any]:
         token = self._config.get_x_bearer_token()
@@ -296,7 +296,11 @@ class OfficialXAPIClient:
         return await asyncio.to_thread(self._api_get_sync, path, params)
 
     async def fetch_latest_posts(
-        self, storage: SQLiteStorage, *, day_utc: str | None = None
+        self,
+        storage: SQLiteStorage,
+        *,
+        handles: list[str] | None = None,
+        day_utc: str | None = None,
     ) -> tuple[list[NewsItem], int]:
         """Fetch latest posts for configured handles up to the strict daily budget.
 
@@ -305,7 +309,8 @@ class OfficialXAPIClient:
         today = day_utc or datetime.now(UTC).strftime("%Y-%m-%d")
         used_today = storage.get_x_daily_posts_read(today)
         budget = self._config.x_max_posts_per_day
-        if not self.is_configured() or used_today >= budget:
+        target_handles = handles if handles is not None else self._config.x_handles
+        if not self.is_configured() or not target_handles or used_today >= budget:
             return [], used_today
 
         collected: list[NewsItem] = []
@@ -315,7 +320,7 @@ class OfficialXAPIClient:
         if self._config.x_exclude_retweets:
             excludes.append("retweets")
 
-        for raw_handle in self._config.x_handles:
+        for raw_handle in target_handles:
             remaining = budget - used_today
             if remaining < 5:
                 # X API v2 enforces max_results >= 5; stop cleanly to respect daily cost ceiling

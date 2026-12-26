@@ -152,6 +152,19 @@ _MIGRATIONS: list[tuple[int, str]] = [
         );
         """,
     ),
+    (
+        3,
+        """
+        CREATE TABLE IF NOT EXISTS news_subscriptions (
+            kind TEXT NOT NULL,
+            target TEXT NOT NULL,
+            label TEXT NOT NULL,
+            state TEXT NOT NULL,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (kind, target)
+        );
+        """,
+    ),
 ]
 
 
@@ -745,6 +758,44 @@ class SQLiteStorage:
             )
             self._conn.commit()
             return self.get_x_daily_posts_read(day_utc)
+
+    def upsert_news_subscription(
+        self, *, kind: str, target: str, label: str, state: str = "active"
+    ) -> None:
+        """Persist an active or removed news subscription ('x' handle or 'rss' URL)."""
+        norm_target = target.lower().lstrip("@").strip() if kind == "x" else target.strip()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO news_subscriptions(kind, target, label, state, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(kind, target) DO UPDATE SET
+                    label=excluded.label,
+                    state=excluded.state,
+                    updated_at=excluded.updated_at
+                """,
+                (kind, norm_target, label.strip(), state, time.time()),
+            )
+            self._conn.commit()
+
+    def list_news_subscriptions(self, *, kind: str | None = None) -> list[dict[str, str]]:
+        sql = "SELECT kind, target, label, state FROM news_subscriptions"
+        params: tuple[str, ...] = ()
+        if kind is not None:
+            sql += " WHERE kind = ?"
+            params = (kind,)
+        sql += " ORDER BY kind, label"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [
+                {
+                    "kind": str(r["kind"]),
+                    "target": str(r["target"]),
+                    "label": str(r["label"]),
+                    "state": str(r["state"]),
+                }
+                for r in rows
+            ]
 
     # --- Audit Log (Bounded & Secret-Redacted) ---
 
