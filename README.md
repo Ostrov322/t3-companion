@@ -64,7 +64,7 @@ Measured on Debian 13 (Linux 6.12, Python 3.13.5, 4 vCPU, 8 GiB RAM) via `PYTHON
 | `/browser [url]` | `ACTION` | Launch isolated managed Firefox session & return protected noVNC link |
 | `/gemini` | `ACTION` | Open `https://gemini.google.com/` in managed browser for **manual** human use |
 | `/stopbrowser` | `CONFIRM` | Gracefully stop managed browser session (preserves profile & cookies; never touches external browsers) |
-| `/projects` | `READ` | Configured T3 Code projects & CLI status |
+| `/projects` | `READ` | Configured T3 Code projects, CLI status, and one-tap per-project mute/unmute buttons |
 | `/threads` | `READ` | Recent T3 Code threads with clickable links |
 | `/agents` | `READ` | Running, waiting, and recently finished T3 Code agents |
 | `/news [all\|rss\|x\|@handle]` | `READ` / `ACTION` | Opt-in AI news digest (RSS/YouTube + Official X API v2) or quick-subscribe via `/news @handle` / `/news add <url> [name]` |
@@ -83,7 +83,7 @@ Measured on Debian 13 (Linux 6.12, Python 3.13.5, 4 vCPU, 8 GiB RAM) via `PYTHON
 ## 30-Second Offline Quick Start (No Tokens Required)
 
 ```bash
-git clone <your-repo-url> t3-companion
+git clone https://github.com/Ostrov322/t3-companion.git
 cd t3-companion
 
 # 1. Validate example configuration
