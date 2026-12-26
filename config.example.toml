@@ -64,7 +64,9 @@ watched_services = [
 [gmail]
 enabled = false                        # Enable after configuring OAuth 2.0 credentials
 client_id_env = "T3_COMPANION_GMAIL_CLIENT_ID"
+client_id_file = ""
 client_secret_env = "T3_COMPANION_GMAIL_CLIENT_SECRET"
+client_secret_file = ""
 token_file = "./data/gmail_oauth_token.json"
 scopes = ["https://www.googleapis.com/auth/gmail.readonly"]
 daily_digest_enabled = false           # Opt-in daily digest schedule

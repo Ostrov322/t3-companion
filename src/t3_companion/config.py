@@ -139,7 +139,9 @@ class MonitorConfig:
 class GmailConfig:
     enabled: bool = False
     client_id_env: str = "T3_COMPANION_GMAIL_CLIENT_ID"
+    client_id_file: str = ""
     client_secret_env: str = "T3_COMPANION_GMAIL_CLIENT_SECRET"
+    client_secret_file: str = ""
     token_file: str = "./data/gmail_oauth_token.json"
     scopes: list[str] = field(
         default_factory=lambda: ["https://www.googleapis.com/auth/gmail.readonly"]
@@ -164,10 +166,10 @@ class GmailConfig:
     )
 
     def get_client_id(self) -> str:
-        return resolve_secret(self.client_id_env)
+        return resolve_secret(self.client_id_env, self.client_id_file)
 
     def get_client_secret(self) -> str:
-        return resolve_secret(self.client_secret_env)
+        return resolve_secret(self.client_secret_env, self.client_secret_file)
 
 
 @dataclass(slots=True)
