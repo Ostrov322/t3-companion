@@ -153,14 +153,35 @@ class GmailSkill(BaseSkill):
     ) -> OutgoingMessage:
         return await self.build_digest(incremental=True)
 
+    def _user_tz(self) -> ZoneInfo:
+        assert self.runtime is not None
+        return ZoneInfo(
+            self.runtime.storage.get_setting("timezone") or self.runtime.config.app.timezone
+        )
+
+    @staticmethod
+    def _is_unread(msg: GmailMessage) -> bool:
+        return any(lb.upper() == "UNREAD" for lb in msg.labels)
+
+    @staticmethod
+    def _format_received_at(ts: float, tz: ZoneInfo, *, include_year_always: bool = False) -> str:
+        dt = datetime.fromtimestamp(ts, tz=tz)
+        now = datetime.now(tz)
+        if include_year_always or dt.year != now.year:
+            return dt.strftime("%d.%m.%Y %H:%M")
+        return dt.strftime("%d.%m %H:%M")
+
     async def handle_callback(self, req: CallbackRequest) -> OutgoingMessage | None:
         assert self.runtime is not None
         msg_id = req.payload
         if req.action == "detail":
+            tz = self._user_tz()
             msg = self._cache.get(msg_id)
             if msg is not None:
                 safe_subj = scrub_sensitive_text(msg.subject)
                 safe_body = scrub_sensitive_text(msg.body_text or msg.snippet)[:1200]
+                when_str = self._format_received_at(msg.received_at, tz, include_year_always=True)
+                read_str = "📩 не прочитано" if self._is_unread(msg) else "✓ прочитано"
                 inj_warn = (
                     "\n\n⚠️ Обнаружены признаки подозрительных инструкций в тексте письма — "
                     "текст показан исключительно как данные."
@@ -170,7 +191,9 @@ class GmailSkill(BaseSkill):
                 return OutgoingMessage(
                     text=(
                         f"✉️ {safe_subj}\n"
-                        f"От: {msg.sender_name} <{msg.sender_email}>\n\n"
+                        f"От: {msg.sender_name} <{msg.sender_email}>\n"
+                        f"Получено: {when_str} ({tz.key})\n"
+                        f"Статус: {read_str}\n\n"
                         f"{safe_body}{inj_warn}"
                     ),
                     buttons=[
@@ -189,10 +212,14 @@ class GmailSkill(BaseSkill):
                 )
             stored = self.runtime.storage.get_gmail_message(msg_id)
             if stored:
+                when_str = self._format_received_at(
+                    float(stored["received_at"]), tz, include_year_always=True
+                )
                 return OutgoingMessage(
                     text=(
                         f"✉️ {scrub_sensitive_text(str(stored['subject']))}\n"
-                        f"От: {stored['sender']}\n\n"
+                        f"От: {stored['sender']}\n"
+                        f"Получено: {when_str} ({tz.key})\n\n"
                         f"{scrub_sensitive_text(str(stored['snippet']))}"
                     )
                 )
@@ -270,11 +297,12 @@ class GmailSkill(BaseSkill):
         priority_set, ignored_set = self._sender_sets()
         spam_kw = self.runtime.config.gmail.spam_keywords
 
-        # Deduplicate by thread_id keeping the latest message per thread
+        # Deduplicate by thread_id keeping the latest message per thread, sorted newest first
         by_thread: dict[str, GmailMessage] = {}
         for m in sorted(msgs, key=lambda x: x.received_at):
             by_thread[m.thread_id] = m
-        deduped = list(by_thread.values())
+        deduped = sorted(by_thread.values(), key=lambda x: x.received_at, reverse=True)
+        tz = self._user_tz()
 
         important: list[GmailMessage] = []
         interesting: list[GmailMessage] = []
@@ -318,7 +346,9 @@ class GmailSkill(BaseSkill):
             lines.append("🔴 Важное")
             for m in important[:8]:
                 summary = await self._summarize_one(m)
-                lines.append(f"• {m.sender_name} — {summary}")
+                when_str = self._format_received_at(m.received_at, tz)
+                read_str = "📩 не прочитано" if self._is_unread(m) else "✓ прочитано"
+                lines.append(f"• [{when_str} | {read_str}] {m.sender_name} — {summary}")
                 buttons.append(
                     [
                         InlineButton(f"🔎 {m.sender_name[:18]}", callback_data=f"gmail:detail:{m.message_id}"),
@@ -332,7 +362,9 @@ class GmailSkill(BaseSkill):
             lines.append("🟡 Интересное")
             for m in interesting[:8]:
                 summary = await self._summarize_one(m)
-                lines.append(f"• {m.sender_name} — {summary}")
+                when_str = self._format_received_at(m.received_at, tz)
+                read_str = "📩 не прочитано" if self._is_unread(m) else "✓ прочитано"
+                lines.append(f"• [{when_str} | {read_str}] {m.sender_name} — {summary}")
                 if len(buttons) < 8:
                     buttons.append(
                         [

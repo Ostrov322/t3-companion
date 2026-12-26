@@ -130,6 +130,8 @@ class GmailSkillTests(unittest.IsolatedAsyncioTestCase):
             digest = engine.bot_client.sent[-1].message.text
             self.assertIn("🔴 Важное", digest)
             self.assertIn("Netcup", digest)
+            self.assertIn("📩 не прочитано", digest)
+            self.assertIn("✓ прочитано", digest)
             self.assertNotIn("991234", digest)  # OTP scrubbed!
             self.assertIn("🟡 Интересное", digest)
             self.assertIn("GitHub", digest)
@@ -140,11 +142,13 @@ class GmailSkillTests(unittest.IsolatedAsyncioTestCase):
             second = engine.bot_client.sent[-1].message.text
             self.assertIn("Новых важных писем", second)
 
-            # Detail callback shows injection warning and scrubbed OTP
+            # Detail callback shows received time, read status, injection warning, and scrubbed OTP
             await engine.transport.inject_callback(
                 "gmail:detail:m_bill", user_id=1001, chat_id=1001
             )
             detail = engine.bot_client.sent[-1].message.text
+            self.assertIn("Получено:", detail)
+            self.assertIn("Статус: 📩 не прочитано", detail)
             self.assertNotIn("991234", detail)
             self.assertIn("подозрительных инструкций", detail)
 
