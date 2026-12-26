@@ -98,8 +98,8 @@ class GmailSkill(BaseSkill):
     @property
     def commands(self) -> list[CommandSpec]:
         return [
-            CommandSpec("mail", "Проверить новые письма в Gmail", PermissionLevel.READ),
-            CommandSpec("digest", "Сформировать сводку по почте", PermissionLevel.READ),
+            CommandSpec("mail", "Последние 10 писем на почте", PermissionLevel.READ),
+            CommandSpec("digest", "Сформировать отфильтрованную сводку по почте", PermissionLevel.READ),
             CommandSpec("unread", "Показать непрочитанные письма", PermissionLevel.READ),
         ]
 
@@ -142,8 +142,10 @@ class GmailSkill(BaseSkill):
         return priority, ignored
 
     async def handle_command(self, req: CommandRequest) -> OutgoingMessage:
-        if req.command in {"mail", "digest"}:
-            return await self.build_digest(incremental=(req.command == "mail"))
+        if req.command == "mail":
+            return await self.list_latest(limit=10)
+        if req.command == "digest":
+            return await self.build_digest(incremental=False)
         if req.command == "unread":
             return await self.list_unread()
         return OutgoingMessage(text="Неизвестная почтовая команда.")
@@ -151,7 +153,7 @@ class GmailSkill(BaseSkill):
     async def invoke_tool(
         self, tool_name: str, arguments: dict[str, Any], *, chat_id: int, user_id: int
     ) -> OutgoingMessage:
-        return await self.build_digest(incremental=True)
+        return await self.list_latest(limit=10)
 
     def _user_tz(self) -> ZoneInfo:
         assert self.runtime is not None
@@ -238,6 +240,63 @@ class GmailSkill(BaseSkill):
             return OutgoingMessage(text=f"✅ Отправитель {sender} {verb}.")
         return None
 
+    async def list_latest(self, *, limit: int = 10) -> OutgoingMessage:
+        """Show the latest N messages regardless of read state or previous syncs."""
+        assert self.runtime is not None and self._client is not None
+        if not self._client.is_configured():
+            return OutgoingMessage(
+                text=(
+                    "📬 Gmail API ещё не подключён.\n"
+                    "Настройте OAuth 2.0 (`gmail.readonly`) по инструкции в docs/setup-telegram-gmail.md "
+                    "и выполните `t3-companion gmail-auth`."
+                )
+            )
+        raw_msgs = await self._client.list_recent_messages(
+            after_epoch=None,
+            max_results=max(limit, 15),
+        )
+        if not raw_msgs:
+            return OutgoingMessage(text="📭 Писем в ящике не найдено.")
+
+        # Deduplicate by thread keeping the latest message per thread, newest first
+        by_thread: dict[str, GmailMessage] = {}
+        for m in sorted(raw_msgs, key=lambda x: x.received_at):
+            by_thread[m.thread_id] = m
+        latest = sorted(by_thread.values(), key=lambda x: x.received_at, reverse=True)[:limit]
+
+        tz = self._user_tz()
+        priority_set, ignored_set = self._sender_sets()
+        spam_kw = self.runtime.config.gmail.spam_keywords
+
+        lines: list[str] = [f"📬 Последние {len(latest)} писем\n"]
+        buttons: list[list[InlineButton]] = []
+        for idx, m in enumerate(latest, start=1):
+            cat = classify_message_rules(
+                m,
+                priority_senders=priority_set,
+                ignored_senders=ignored_set,
+                spam_keywords=spam_kw,
+            )
+            cat_icon = {"important": "🔴", "interesting": "🟡", "filtered": "⚪"}.get(cat, "⚪")
+            self._cache[m.message_id] = m
+            when_str = self._format_received_at(m.received_at, tz)
+            read_str = "📩 не прочитано" if self._is_unread(m) else "✓ прочитано"
+            summary = await self._summarize_one(m)
+            lines.append(f"{idx}. {cat_icon} [{when_str} | {read_str}] {m.sender_name} — {summary}")
+            if len(buttons) < 8:
+                buttons.append(
+                    [
+                        InlineButton(
+                            f"🔎 {idx}. {m.sender_name[:16]}",
+                            callback_data=f"gmail:detail:{m.message_id}",
+                        ),
+                        InlineButton("🌐 Gmail", url=m.gmail_web_url),
+                        InlineButton("🔇", callback_data=f"gmail:ignore:{m.message_id}"),
+                    ]
+                )
+
+        return OutgoingMessage(text="\n".join(lines), buttons=buttons)
+
     async def list_unread(self) -> OutgoingMessage:
         assert self.runtime is not None and self._client is not None
         if not self._client.is_configured():
@@ -275,19 +334,17 @@ class GmailSkill(BaseSkill):
             for m in raw_msgs
             if not (incremental and self.runtime.storage.is_gmail_message_seen(m.message_id))
         ]
-        if raw_msgs:
+        if incremental and raw_msgs:
             newest_ts = max(m.received_at for m in raw_msgs)
             self.runtime.storage.set_setting("gmail_last_sync_epoch", str(int(newest_ts)))
 
         if not new_msgs:
             return OutgoingMessage(text="📭 Новых важных писем с момента последней проверки нет.")
 
-        tz = ZoneInfo(
-            self.runtime.storage.get_setting("timezone") or self.runtime.config.app.timezone
-        )
+        tz = self._user_tz()
         today = datetime.now(tz).strftime("%d.%m.%Y")
         return await self._format_messages_digest(
-            new_msgs, title=f"📬 Почта за {today}", record_seen=True
+            new_msgs, title=f"📬 Почта за {today}", record_seen=incremental
         )
 
     async def _format_messages_digest(

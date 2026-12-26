@@ -126,21 +126,36 @@ class GmailSkillTests(unittest.IsolatedAsyncioTestCase):
             assert isinstance(engine.transport, DryRunTransport)
             assert isinstance(engine.bot_client, DryRunBotClient)
 
+            # /mail always returns the latest emails even if already seen or read
             await engine.transport.inject_text("/mail", user_id=1001, chat_id=1001)
+            latest_text = engine.bot_client.sent[-1].message.text
+            self.assertIn("Последние 3 писем", latest_text)
+            self.assertIn("Netcup", latest_text)
+            self.assertIn("Shop Promo", latest_text)
+            self.assertIn("📩 не прочитано", latest_text)
+            self.assertIn("✓ прочитано", latest_text)
+            self.assertNotIn("991234", latest_text)  # OTP scrubbed!
+
+            # Repeated /mail still shows the latest emails (no empty dedup message)
+            await engine.transport.inject_text("/mail", user_id=1001, chat_id=1001)
+            self.assertIn("Netcup", engine.bot_client.sent[-1].message.text)
+
+            # /digest shows categorized and filtered summary
+            await engine.transport.inject_text("/digest", user_id=1001, chat_id=1001)
             digest = engine.bot_client.sent[-1].message.text
             self.assertIn("🔴 Важное", digest)
-            self.assertIn("Netcup", digest)
-            self.assertIn("📩 не прочитано", digest)
-            self.assertIn("✓ прочитано", digest)
-            self.assertNotIn("991234", digest)  # OTP scrubbed!
             self.assertIn("🟡 Интересное", digest)
-            self.assertIn("GitHub", digest)
             self.assertIn("Отфильтровано несущественных писем: 1", digest)
 
-            # Second /mail call must deduplicate already seen messages
-            await engine.transport.inject_text("/mail", user_id=1001, chat_id=1001)
-            second = engine.bot_client.sent[-1].message.text
-            self.assertIn("Новых важных писем", second)
+            # Incremental daily digest deduplicates already-seen messages
+            from t3_companion.skills.gmail_skill import GmailSkill
+
+            gmail_skill = engine.registry.get_skill("gmail")
+            assert isinstance(gmail_skill, GmailSkill)
+            first_inc = await gmail_skill.build_digest(incremental=True)
+            self.assertIn("🔴 Важное", first_inc.text)
+            second_inc = await gmail_skill.build_digest(incremental=True)
+            self.assertIn("Новых важных писем", second_inc.text)
 
             # Detail callback shows received time, read status, injection warning, and scrubbed OTP
             await engine.transport.inject_callback(
