@@ -21,5 +21,6 @@ config.prod.toml
 .env.*
 secrets/
 tokens/
+data/
 oauth_token.json
 client_secret*.json
