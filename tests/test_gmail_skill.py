@@ -136,9 +136,12 @@ class GmailSkillTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("✓ прочитано", latest_text)
             self.assertNotIn("991234", latest_text)  # OTP scrubbed!
 
-            # Repeated /mail still shows the latest emails (no empty dedup message)
-            await engine.transport.inject_text("/mail", user_id=1001, chat_id=1001)
-            self.assertIn("Netcup", engine.bot_client.sent[-1].message.text)
+            # Repeated /mail still shows the latest emails and supports /mail <N> override
+            await engine.transport.inject_text("/mail 2", user_id=1001, chat_id=1001)
+            limited_text = engine.bot_client.sent[-1].message.text
+            self.assertIn("Последние 2 писем", limited_text)
+            self.assertIn("Netcup", limited_text)
+            self.assertNotIn("Shop Promo", limited_text)
 
             # /digest shows categorized and filtered summary
             await engine.transport.inject_text("/digest", user_id=1001, chat_id=1001)

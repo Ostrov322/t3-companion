@@ -53,6 +53,16 @@ class ConfigAndRedactionTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             cfg.validate()
 
+    def test_rejects_invalid_gmail_latest_limit(self) -> None:
+        cfg = CompanionConfig()
+        cfg.telegram.allowed_user_ids = [42]
+        cfg.gmail.latest_messages_limit = 0
+        with self.assertRaises(ConfigError):
+            cfg.validate()
+        cfg.gmail.latest_messages_limit = 100
+        with self.assertRaises(ConfigError):
+            cfg.validate()
+
     def test_secret_redactor_scrubs_logs_and_audit(self) -> None:
         redactor = SecretRedactor()
         fake_bot_token = "987654321:AAFakeSecretTokenValue1234567890abcd"

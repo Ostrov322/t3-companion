@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Bytecode compile check
+        run: python3 -m compileall -q src tests
+
+      - name: Validate config.example.toml
+        run: PYTHONPATH=src python3 -m t3_companion check-config --config config.example.toml
+
+      - name: Run unit, security, and integration tests
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+
+      - name: Offline dry-run smoke check
+        run: PYTHONPATH=src python3 -m t3_companion dry-run --cmd "/start" --cmd "/help" --cmd "/health"

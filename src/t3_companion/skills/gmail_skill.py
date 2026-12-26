@@ -98,7 +98,12 @@ class GmailSkill(BaseSkill):
     @property
     def commands(self) -> list[CommandSpec]:
         return [
-            CommandSpec("mail", "Последние 10 писем на почте", PermissionLevel.READ),
+            CommandSpec(
+                "mail",
+                "Последние письма на почте",
+                PermissionLevel.READ,
+                usage="/mail [1..50]",
+            ),
             CommandSpec("digest", "Сформировать отфильтрованную сводку по почте", PermissionLevel.READ),
             CommandSpec("unread", "Показать непрочитанные письма", PermissionLevel.READ),
         ]
@@ -142,8 +147,12 @@ class GmailSkill(BaseSkill):
         return priority, ignored
 
     async def handle_command(self, req: CommandRequest) -> OutgoingMessage:
+        assert self.runtime is not None
         if req.command == "mail":
-            return await self.list_latest(limit=10)
+            limit = self.runtime.config.gmail.latest_messages_limit
+            if req.args and req.args[0].isdigit():
+                limit = max(1, min(50, int(req.args[0])))
+            return await self.list_latest(limit=limit)
         if req.command == "digest":
             return await self.build_digest(incremental=False)
         if req.command == "unread":
@@ -153,7 +162,8 @@ class GmailSkill(BaseSkill):
     async def invoke_tool(
         self, tool_name: str, arguments: dict[str, Any], *, chat_id: int, user_id: int
     ) -> OutgoingMessage:
-        return await self.list_latest(limit=10)
+        assert self.runtime is not None
+        return await self.list_latest(limit=self.runtime.config.gmail.latest_messages_limit)
 
     def _user_tz(self) -> ZoneInfo:
         assert self.runtime is not None

@@ -148,6 +148,7 @@ class GmailConfig:
     )
     daily_digest_enabled: bool = False
     daily_digest_time: str = "10:00"
+    latest_messages_limit: int = 10
     max_messages_per_sync: int = 30
     allow_ai_summary: bool = False
     priority_senders: list[str] = field(default_factory=list)
@@ -332,6 +333,10 @@ class CompanionConfig:
             raise ConfigError("monitor.hysteresis_samples must be >= 1")
 
         _validate_hhmm(self.gmail.daily_digest_time, "gmail.daily_digest_time")
+        if not (1 <= self.gmail.latest_messages_limit <= 50):
+            raise ConfigError("gmail.latest_messages_limit must be in 1..50")
+        if not (1 <= self.gmail.max_messages_per_sync <= 50):
+            raise ConfigError("gmail.max_messages_per_sync must be in 1..50")
         for scope in self.gmail.scopes:
             if "readonly" not in scope:
                 raise ConfigError(

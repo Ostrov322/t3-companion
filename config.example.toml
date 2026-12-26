@@ -71,9 +71,10 @@ token_file = "./data/gmail_oauth_token.json"
 scopes = ["https://www.googleapis.com/auth/gmail.readonly"]
 daily_digest_enabled = false           # Opt-in daily digest schedule
 daily_digest_time = "10:00"            # Local time in app.timezone
+latest_messages_limit = 10             # Default number of latest emails shown by /mail (1..50)
 max_messages_per_sync = 30
 allow_ai_summary = false               # Explicit opt-in required before sending email text to AI
-priority_senders = ["billing@netcup.de", "noreply@github.com"]
+priority_senders = ["billing@hosting.example", "noreply@github.com"]
 ignored_senders = []
 spam_keywords = ["unsubscribe", "promo", "sale", "discount", "newsletter", "реклама", "скидка", "распродажа"]
 
