@@ -120,9 +120,29 @@ class T3CodeSkillTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(notified1), 1)
             self.assertIn("завершил задачу", engine.bot_client.sent[-1].message.text)
 
-            # Repeating poll with same status does NOT re-notify
+            # Repeating poll with same status & updated_at does NOT re-notify
             notified2 = await skill.poll_status_transitions()
             self.assertEqual(notified2, [])
+
+            # Fast turn on the same thread (completed -> running -> completed between polls) notifies!
+            adapter.threads = [
+                T3ThreadSummary(
+                    thread_id="th-1",
+                    project_name="demo",
+                    project_id="pr-1",
+                    title="Build companion",
+                    status="completed",
+                    provider="antigravity",
+                    model="gemini-4-neon",
+                    link="https://app.t3.codes/threads/env/th-1",
+                    settled=False,
+                    blocked_on_wait=False,
+                    pending_background_count=0,
+                    updated_at="2026-12-26T18:59:00Z",
+                )
+            ]
+            notified3 = await skill.poll_status_transitions()
+            self.assertEqual(len(notified3), 1)
         finally:
             await engine.stop()
             engine.storage.close()

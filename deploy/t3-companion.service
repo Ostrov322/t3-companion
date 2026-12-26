@@ -26,22 +26,22 @@ RestartSec=5
 TimeoutStopSec=15
 KillSignal=SIGTERM
 
-# Resource limits (aligned with 8 GiB VPS envelope)
-MemoryHigh=96M
-MemoryMax=128M
-CPUQuota=50%
-TasksMax=64
+# Resource limits
+# Note: T3 Companion itself uses ~25-35 MiB RAM, while short-lived child `t3` CLI calls
+# peak around ~320 MiB; keep enough cgroup headroom so child CLI/browser processes are not throttled.
+MemoryHigh=512M
+MemoryMax=768M
+TasksMax=128
 
 # Hardening
+# Note: omit PrivateTmp=true if using Browser on Demand over host X11 sockets in /tmp/.X11-unix.
 NoNewPrivileges=true
-PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=/var/lib/t3-companion /var/log/t3-companion
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
-RestrictNamespaces=true
 RestrictRealtime=true
 LockPersonality=true
 CapabilityBoundingSet=

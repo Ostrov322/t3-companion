@@ -178,6 +178,7 @@ class T3CodeSkill(BaseSkill):
         for t in threads:
             old = prev.get(t.thread_id)
             old_status = old["status"] if old else None
+            old_updated_at = old["updated_at"] if old else None
             self.runtime.storage.save_t3_snapshot(
                 thread_id=t.thread_id,
                 project_name=t.project_name,
@@ -188,7 +189,13 @@ class T3CodeSkill(BaseSkill):
             )
             if old_status is None:
                 continue  # Baseline capture — do not spam on first observation
-            if old_status != t.status and t.status in _NOTIFY_STATUSES:
+            status_changed = old_status != t.status and t.status in _NOTIFY_STATUSES
+            fast_turn_finished = (
+                t.status in {"completed", "failed", "waiting"}
+                and bool(t.updated_at)
+                and old_updated_at != t.updated_at
+            )
+            if status_changed or fast_turn_finished:
                 label = {
                     "completed": "✅ Агент завершил задачу",
                     "failed": "🔴 Задача агента завершилась с ошибкой",
