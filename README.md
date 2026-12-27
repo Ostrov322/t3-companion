@@ -2,7 +2,7 @@
 
 **A lightweight, security-hardened personal autonomous assistant for self-hosted [T3 Code](https://t3.codes) VPS environments.**
 
-`T3 Companion` runs 24/7 as a single zero-dependency Python 3.13 daemon (**~23 MiB PSS / ~34 MiB RSS**, **~0.005% idle CPU**), connects via **Telegram** (Long Polling or loopback Webhook) and/or **Discord** (outbound Gateway v10 with native Slash Commands & buttons), supports live **English / Russian** UI switching (`/settings lang en|ru`), monitors your VPS accurately using Linux PSS metrics, reads and triages Gmail read-only, launches Firefox on Demand behind your existing protected noVNC gateway, tracks T3 Code agents/threads through the official CLI, and optionally routes natural-language requests through an isolated `AIRouter`.
+`T3 Companion` runs 24/7 as a single zero-dependency Python 3.13 daemon (**~23 MiB PSS / ~34 MiB RSS**, **~0.005% idle CPU**), connects via **Telegram** (Long Polling or loopback Webhook) and/or **Discord** (outbound Gateway v10 with native Slash Commands & buttons), supports live **English / Russian** UI switching (`/settings lang en|ru`), monitors your VPS accurately using Linux PSS metrics, reads and triages Gmail read-only, launches Firefox on Demand behind your existing protected noVNC gateway, tracks T3 Code agents/threads through the local read-only API and official CLI, and optionally routes natural-language requests through an isolated `AIRouter`.
 
 ---
 
@@ -65,7 +65,7 @@ Measured on Debian 13 (Linux 6.12, Python 3.13.5, 4 vCPU, 8 GiB RAM) via `PYTHON
 | `/browser [url]` | `ACTION` | Launch isolated managed Firefox session & return protected noVNC link |
 | `/gemini` | `ACTION` | Open `https://gemini.google.com/` in managed browser for **manual** human use |
 | `/stopbrowser` | `CONFIRM` | Gracefully stop managed browser session (preserves profile & cookies; never touches external browsers) |
-| `/projects` | `READ` | Configured T3 Code projects, CLI status, and one-tap per-project mute/unmute buttons |
+| `/projects` | `READ` | Discovered T3 Code projects, CLI status, and one-tap per-project mute/unmute buttons |
 | `/threads` | `READ` | Recent T3 Code threads with clickable links |
 | `/agents` | `READ` | Running, waiting, and recently finished T3 Code agents |
 | `/news [all\|rss\|x\|@handle]` | `READ` / `ACTION` | Opt-in AI news digest (RSS/YouTube + Official X API v2) or quick-subscribe via `/news @handle` / `/news add <url> [name]` |
@@ -108,7 +108,7 @@ PYTHONPATH=src python3 -m t3_companion benchmark --seconds 5
 ## Configuration & Deployment
 
 1. Copy [config.example.toml](config.example.toml) to `config.toml` (`chmod 600` — gitignored).
-2. Replace placeholders (`allowed_user_ids`, `timezone`, `browser.novnc_url`, `[[t3_code.projects]]`).
+2. Replace placeholders (`allowed_user_ids`, `timezone`, `browser.novnc_url`).
 3. Supply secrets strictly via environment variables or `0600` files inside `secrets/` (gitignored) — never commit tokens or real hostnames.
 4. Choose your Telegram transport:
    - **`polling` (default):** Outbound `getUpdates` (`timeout=30`), zero open ports, zero Nginx/Cloudflare edits, persisted offset recovery.

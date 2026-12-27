@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -23,6 +24,8 @@ from t3_companion.integrations.gmail_client import (
     OfficialGmailClient,
     scrub_sensitive_text,
 )
+
+logger = logging.getLogger(__name__)
 
 _IMPORTANT_KEYWORDS: tuple[str, ...] = (
     "invoice",
@@ -130,6 +133,8 @@ class GmailSkill(BaseSkill):
                 hhmm=cfg.daily_digest_time,
                 timezone=tz_name,
             )
+        else:
+            runtime.scheduler.cancel_job("sys:gmail_daily_digest")
 
     def _sender_sets(self) -> tuple[set[str], set[str]]:
         assert self.runtime is not None
@@ -565,13 +570,14 @@ class GmailSkill(BaseSkill):
     async def _run_daily_digest(self, payload: dict[str, Any]) -> None:
         assert self.runtime is not None and self._client is not None
         if not self._client.is_configured():
+            logger.info("Gmail daily mail skipped: client not configured")
             return
-        msg = await self.build_digest(incremental=True)
-        if msg.text.startswith("📭"):
-            return
-        await self.runtime.notifications.notify(
+        limit = self.runtime.config.gmail.latest_messages_limit
+        msg = await self.list_latest(limit=limit)
+        sent = await self.runtime.notifications.notify(
             msg.text, priority=Priority.NORMAL, buttons=msg.buttons
         )
+        logger.info("Gmail daily mail %s (limit=%d)", "sent" if sent else "suppressed", limit)
 
     async def health_check(self) -> HealthStatus:
         if self._client and self._client.is_configured():

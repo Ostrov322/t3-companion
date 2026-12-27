@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import time
+from datetime import datetime
 from typing import Any
 
 from t3_companion.core.skill import BaseSkill, CallbackRequest, CommandRequest, SkillRuntime
@@ -20,6 +23,8 @@ from t3_companion.integrations.t3_code import (
     T3CodeCLIAdapter,
     T3ThreadSummary,
 )
+
+logger = logging.getLogger(__name__)
 
 _ACTIVE_STATUSES: frozenset[str] = frozenset({"running", "starting", "preparing", "queued"})
 _NOTIFY_STATUSES: frozenset[str] = frozenset({"completed", "failed", "waiting", "interrupted"})
@@ -48,6 +53,7 @@ class T3CodeSkill(BaseSkill):
     def __init__(self, adapter: T3CodeAdapterProtocol | None = None) -> None:
         super().__init__()
         self._adapter = adapter
+        self._last_poll = time.time()
 
     @property
     def commands(self) -> list[CommandSpec]:
@@ -83,11 +89,14 @@ class T3CodeSkill(BaseSkill):
         runtime.scheduler.register_handler("t3_code.poll_status", self._scheduled_poll)
         cfg = runtime.config.t3_code
         if cfg.enabled and cfg.notifications_enabled and cfg.status_poll_interval_seconds > 0:
+            self._last_poll = float(runtime.storage.get_setting("t3_last_poll_start") or self._last_poll)
             runtime.scheduler.schedule_interval(
                 job_id="sys:t3_code_poll",
                 handler="t3_code.poll_status",
                 interval_seconds=cfg.status_poll_interval_seconds,
             )
+        else:
+            runtime.scheduler.cancel_job("sys:t3_code_poll")
 
     async def handle_command(self, req: CommandRequest) -> OutgoingMessage:
         if req.command == "projects":
@@ -123,11 +132,16 @@ class T3CodeSkill(BaseSkill):
     def is_project_muted(self, project_name: str) -> bool:
         return project_name.lower() in self.get_muted_projects()
 
-    def set_project_muted(self, project_name: str, muted: bool) -> str | None:
+    def project_allowed(self, project_name: str) -> bool:
+        assert self.runtime is not None
+        allowed = self.runtime.config.t3_code.notification_projects
+        return not allowed or any(p.strip().casefold() == project_name.casefold() for p in allowed)
+
+    async def set_project_muted(self, project_name: str, muted: bool) -> str | None:
         """Mute or unmute a configured project by name; returns canonical name or None if unknown."""
         assert self.runtime is not None and self._adapter is not None
         match = next(
-            (p.name for p in self._adapter.configured_projects() if p.name.lower() == project_name.lower()),
+            (p.name for p in await self._adapter.list_projects() if p.name.lower() == project_name.lower()),
             None,
         )
         if match is None:
@@ -146,8 +160,10 @@ class T3CodeSkill(BaseSkill):
         assert self.runtime is not None
         if req.action == "toggle_mute":
             proj_name = req.payload.strip()
+            if not self.project_allowed(proj_name):
+                return await self.render_projects()
             was_muted = self.is_project_muted(proj_name)
-            updated = self.set_project_muted(proj_name, muted=not was_muted)
+            updated = await self.set_project_muted(proj_name, muted=not was_muted)
             if updated is None:
                 return OutgoingMessage(
                     text=self.t(
@@ -161,7 +177,7 @@ class T3CodeSkill(BaseSkill):
     async def render_projects(self) -> OutgoingMessage:
         assert self.runtime is not None and self._adapter is not None
         info = await self._adapter.get_service_info()
-        projects = self._adapter.configured_projects()
+        projects = await self._adapter.list_projects()
         global_on = self.runtime.notifications.is_notifications_enabled()
         cli_badge = (
             self.t(en="🟢 available", ru="🟢 доступен")
@@ -182,12 +198,16 @@ class T3CodeSkill(BaseSkill):
         if not projects:
             lines.append(
                 self.t(
-                    en="No projects configured. Add [[t3_code.projects]] in config.toml.",
-                    ru="Проекты не настроены. Добавьте [[t3_code.projects]] в config.toml.",
+                    en="No projects found. Check T3 discovery or [[t3_code.projects]].",
+                    ru="Проектов нет. Проверьте автообнаружение T3 или [[t3_code.projects]].",
                 )
             )
         else:
             for p in projects:
+                if not self.project_allowed(p.name):
+                    label = self.t(en="🔕 excluded by config", ru="🔕 отключено в конфиге")
+                    lines.append(f"• {p.name} ({label}) — {p.path}")
+                    continue
                 muted = self.is_project_muted(p.name)
                 bell = (
                     self.t(en="🔕 muted", ru="🔕 заглушен")
@@ -195,7 +215,7 @@ class T3CodeSkill(BaseSkill):
                     else self.t(en="🔔 alerts on", ru="🔔 уведомления вкл")
                 )
                 lines.append(f"• {p.name} ({bell}) — {p.path}")
-                if len(buttons) < 5:
+                if len(buttons) < 5 and len(f"t3_code:toggle_mute:{p.name}".encode()) <= 64:
                     btn_label = (
                         self.t(en=f"🔔 Unmute {p.name}", ru=f"🔔 Включить {p.name}")
                         if muted
@@ -286,56 +306,85 @@ class T3CodeSkill(BaseSkill):
     async def poll_status_transitions(self) -> list[T3ThreadSummary]:
         """Detect thread state transitions (completed / failed / waiting) and notify once."""
         assert self.runtime is not None and self._adapter is not None
-        threads = await self._adapter.list_all_threads(limit_per_project=15)
-        prev = self.runtime.storage.get_t3_snapshots()
+        enabled_since = self.runtime.notifications.notifications_enabled_since()
+        if enabled_since is None:
+            return []  # Global mute: no discovery, CLI calls or snapshot updates.
+        started = time.time()
+        threads = await self._adapter.list_all_threads(limit_per_project=None)
+        storage = self.runtime.storage
+        prev = storage.get_t3_snapshots()
         notified: list[T3ThreadSummary] = []
-
+        historical = 0
         for t in threads:
             old = prev.get(t.thread_id)
-            old_status = old["status"] if old else None
-            old_updated_at = old["updated_at"] if old else None
-            self.runtime.storage.save_t3_snapshot(
-                thread_id=t.thread_id,
-                project_name=t.project_name,
-                title=t.title,
-                status=t.status,
-                link=t.link,
-                updated_at=t.updated_at,
-            )
-            if old_status is None:
+            if old and (old["status"], old["updated_at"], old["run_id"], old["project_name"]) == (
+                t.status, t.updated_at, t.run_id, t.project_name
+            ):
                 continue
-            status_changed = old_status != t.status and t.status in _NOTIFY_STATUSES
-            fast_turn_finished = (
-                t.status in {"completed", "failed", "waiting"}
-                and bool(t.updated_at)
-                and old_updated_at != t.updated_at
+            if t.status in _NOTIFY_STATUSES:
+                if old is None:
+                    changed = True
+                elif old["run_id"] and t.run_id:
+                    changed = old["status"] != t.status or old["run_id"] != t.run_id
+                else:
+                    # Legacy CLI versions and snapshots pre-dating run IDs.
+                    changed = old["status"] != t.status or bool(
+                        t.updated_at and old["updated_at"] != t.updated_at
+                    )
+                if changed and (old is None or enabled_since > self._last_poll):
+                    # Include fast turns after /unmute, but not the backlog from the pause.
+                    try:
+                        finished = datetime.fromisoformat(t.completed_at or t.updated_at).timestamp()
+                    except ValueError:
+                        finished = 0
+                    changed = finished >= max(self._last_poll, enabled_since)
+                    if not changed:
+                        historical += 1
+                if changed and await self._notify_transition(t):
+                    notified.append(t)
+            # Commit after delivery so transient transport failures can be retried.
+            storage.save_t3_snapshot(
+                thread_id=t.thread_id, project_name=t.project_name, title=t.title,
+                status=t.status, link=t.link, updated_at=t.updated_at, run_id=t.run_id,
             )
-            if status_changed or fast_turn_finished:
-                if self.is_project_muted(t.project_name):
-                    continue
-                label = {
-                    "completed": self.t(en="✅ Agent finished task", ru="✅ Агент завершил задачу"),
-                    "failed": self.t(en="🔴 Agent task failed", ru="🔴 Задача агента завершилась с ошибкой"),
-                    "waiting": self.t(en="❓ Agent is waiting for your reply", ru="❓ Агент ожидает вашего ответа"),
-                    "interrupted": self.t(en="🟠 Agent task interrupted", ru="🟠 Задача агента прервана"),
-                }.get(
-                    t.status,
-                    self.t(en=f"ℹ️ Status changed: {t.status}", ru=f"ℹ️ Статус изменён: {t.status}"),
-                )
-                prio = Priority.HIGH if t.status in {"failed", "waiting"} else Priority.NORMAL
-                btns = (
-                    [[InlineButton(self.t(en="🔗 Open thread", ru="🔗 Открыть тред"), url=t.link)]]
-                    if t.link
-                    else []
-                )
-                await self.runtime.notifications.notify(
-                    f"{label}\n[{t.project_name}] {t.title}",
-                    priority=prio,
-                    dedup_key=f"t3:{t.thread_id}:{t.status}:{t.updated_at}",
-                    buttons=btns,
-                )
-                notified.append(t)
+        if historical:
+            logger.info("T3 skipped %d historical thread notifications (baseline)", historical)
+        self._last_poll = started
+        storage.set_setting("t3_last_poll_start", str(started))
         return notified
+
+    async def _notify_transition(self, t: T3ThreadSummary) -> bool:
+        assert self.runtime is not None
+        if not self.project_allowed(t.project_name):
+            logger.info("T3 notification skipped: project %r excluded by config", t.project_name)
+            return False
+        if self.is_project_muted(t.project_name):
+            logger.info("T3 notification skipped: project %r muted", t.project_name)
+            return False
+        label = {
+            "completed": self.t(en="✅ Agent finished task", ru="✅ Агент завершил задачу"),
+            "failed": self.t(en="🔴 Agent task failed", ru="🔴 Задача агента завершилась с ошибкой"),
+            "waiting": self.t(en="❓ Agent is waiting for your reply", ru="❓ Агент ожидает вашего ответа"),
+            "interrupted": self.t(en="🟠 Agent task interrupted", ru="🟠 Задача агента прервана"),
+        }.get(
+            t.status,
+            self.t(en=f"ℹ️ Status changed: {t.status}", ru=f"ℹ️ Статус изменён: {t.status}"),
+        )
+        prio = Priority.HIGH if t.status in {"failed", "waiting"} else Priority.NORMAL
+        btns = (
+            [[InlineButton(self.t(en="🔗 Open thread", ru="🔗 Открыть тред"), url=t.link)]]
+            if t.link
+            else []
+        )
+        sent = await self.runtime.notifications.notify(
+            f"{label}\n[{t.project_name}] {t.title}",
+            priority=prio,
+            dedup_key=f"t3:{t.thread_id}:{t.status}:{t.run_id or t.updated_at}",
+            buttons=btns,
+        )
+        logger.info("T3 notification %s: project=%r status=%s",
+                    "sent" if sent else "suppressed", t.project_name, t.status)
+        return sent
 
     async def health_check(self) -> HealthStatus:
         if self._adapter is None:

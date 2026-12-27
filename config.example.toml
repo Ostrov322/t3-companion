@@ -83,9 +83,9 @@ client_secret_env = "T3_COMPANION_GMAIL_CLIENT_SECRET"
 client_secret_file = ""
 token_file = "./data/gmail_oauth_token.json"
 scopes = ["https://www.googleapis.com/auth/gmail.readonly"]
-daily_digest_enabled = false           # Opt-in daily digest schedule
+daily_digest_enabled = false           # Send /mail daily, even if nothing is new
 daily_digest_time = "10:00"            # Local time in app.timezone
-latest_messages_limit = 10             # Default number of latest emails shown by /mail (1..50)
+latest_messages_limit = 10             # Count for /mail and the daily message (1..50)
 max_messages_per_sync = 30
 allow_ai_summary = false               # Explicit opt-in required before sending email text to AI
 priority_senders = ["billing@hosting.example", "noreply@github.com"]
@@ -111,13 +111,16 @@ vnc_ports = [5910, 6080]               # Loopback VNC/noVNC ports checked for ac
 enabled = true
 cli_binary = "/opt/t3code/t3-0.1.11-linux-x64/t3"
 base_dir = ""                          # Optional override for T3CODE_HOME
-status_poll_interval_seconds = 0       # 0 = manual /threads /agents only; set e.g. 60 for completion alerts
-notifications_enabled = false          # Opt-in proactive completion/error/waiting notifications
+status_poll_interval_seconds = 30      # 0 = manual commands only
+notifications_enabled = true           # Completion, error, waiting and interruption alerts
+auto_discover_projects = true          # All active projects, including newly registered ones
+api_port = 3773                        # Local T3 Code HTTP port (127.0.0.1 only)
+notification_projects = []             # All by default; e.g. ["demo", "Work"] (case-insensitive)
 
-# Declare projects explicitly (official CLI lists threads per project)
-[[t3_code.projects]]
-name = "my-workspace"
-path = "/path/to/your/workspace"
+# Optional aliases by workspace path; also used as CLI fallback if discovery is off/unavailable.
+# [[t3_code.projects]]
+# name = "my-workspace"
+# path = "/path/to/your/workspace"
 
 [news]
 enabled = false                        # Opt-in AI news digest (/news)

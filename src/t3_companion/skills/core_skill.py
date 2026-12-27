@@ -80,7 +80,7 @@ class CoreSkill(BaseSkill):
         if req.command == "settings":
             return self._handle_settings(req)
         if req.command in {"mute", "unmute"}:
-            return self._handle_mute(req, muted=(req.command == "mute"))
+            return await self._handle_mute(req, muted=(req.command == "mute"))
         if req.command == "memory":
             return self._handle_memory(req)
         if req.command == "cancel":
@@ -130,7 +130,7 @@ class CoreSkill(BaseSkill):
             return self._render_settings()
         if req.action == "toggle_notifications":
             cur = self.runtime.notifications.is_notifications_enabled()
-            self.runtime.storage.set_setting("notifications_enabled", "false" if cur else "true")
+            self.runtime.notifications.set_notifications_enabled(not cur)
             return self._render_settings()
         if req.action == "toggle_quiet":
             cur = self._is_quiet_enabled()
@@ -380,15 +380,15 @@ class CoreSkill(BaseSkill):
         ]
         return OutgoingMessage(text=text, buttons=buttons)
 
-    def _handle_mute(self, req: CommandRequest, *, muted: bool) -> OutgoingMessage:
+    async def _handle_mute(self, req: CommandRequest, *, muted: bool) -> OutgoingMessage:
         assert self.runtime is not None
         if not req.args:
-            self.runtime.storage.set_setting("notifications_enabled", "false" if muted else "true")
+            self.runtime.notifications.set_notifications_enabled(not muted)
             if muted:
                 return OutgoingMessage(
                     text=self.t(
-                        en="🔕 All proactive notifications muted.\nManual commands still work. Re-enable with /unmute.",
-                        ru="🔕 Все проактивные уведомления бота отключены.\nРучные команды продолжают работать. Вернуть уведомления: /unmute",
+                        en="🔕 All proactive notifications muted. T3 polling paused.\nManual commands still work. Re-enable with /unmute.",
+                        ru="🔕 Все уведомления отключены. Фоновый опрос T3 приостановлен.\nРучные команды продолжают работать. Вернуть уведомления: /unmute",
                     ),
                     buttons=[
                         [
@@ -417,15 +417,17 @@ class CoreSkill(BaseSkill):
                     ru="Модуль T3 Code не зарегистрирован.",
                 )
             )
-        updated = t3_skill.set_project_muted(project_arg, muted=muted)
+        if not t3_skill.project_allowed(project_arg):
+            return OutgoingMessage(text=self.t(
+                en="This project is excluded by t3_code.notification_projects. See /projects.",
+                ru="Этот проект отключён в t3_code.notification_projects. Список: /projects.",
+            ))
+        updated = await t3_skill.set_project_muted(project_arg, muted=muted)
         if updated is None:
-            names = ", ".join(p.name for p in self.runtime.config.t3_code.projects) or self.t(
-                en="none", ru="нет"
-            )
             return OutgoingMessage(
                 text=self.t(
-                    en=f"❓ Project '{project_arg}' not found.\nConfigured projects: {names}\nSee buttons: /projects",
-                    ru=f"❓ Проект «{project_arg}» не найден.\nДоступные проекты: {names}\nСписок с кнопками: /projects",
+                    en=f"❓ Project '{project_arg}' not found. See /projects.",
+                    ru=f"❓ Проект «{project_arg}» не найден. Список: /projects.",
                 )
             )
         if muted:
@@ -492,7 +494,7 @@ class CoreSkill(BaseSkill):
             )
         if sub in {"notify", "notifications"} and len(req.args) >= 2 and req.args[1].lower() in {"on", "off"}:
             val = "true" if req.args[1].lower() == "on" else "false"
-            self.runtime.storage.set_setting("notifications_enabled", val)
+            self.runtime.notifications.set_notifications_enabled(val == "true")
             return OutgoingMessage(
                 text=(
                     self.t(en="🔔 Notifications enabled.", ru="🔔 Уведомления включены.")

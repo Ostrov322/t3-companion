@@ -57,8 +57,8 @@ Inspection of the installed `T3 Code` binary (`t3 v0.1.11`, running as `t3code.s
 | `t3 thread show <threadId> --messages <N> --json` | Thread state and latest messages | Official JSON |
 
 ### Discovered Limitations (Documented Honestly)
-1. **No `t3 project list` CLI subcommand:** `t3 project` exposes `add`, `remove`, and `rename`, while `/api/projects` over HTTP requires an authenticated browser session (`401` unauthenticated). Because `T3 Companion` must never extract browser cookies or read internal T3 databases directly, configured projects are declared explicitly in `config.toml` under `[[t3_code.projects]]` (name + local directory path), and the adapter queries `t3 thread list --project <path> --json` for each.
-2. **No external streaming event bus:** External processes do not have a public WebSocket/SSE subscription without browser cookies. Therefore, thread status transitions (`running` -> `completed` / `failed` / `waiting`) are detected via low-frequency, configurable CLI polling (default 30–60s, disabled unless enabled in config) behind a clean `T3CodeAdapter` interface so a future official SDK/event stream can drop in without changing skill logic.
+1. **No `t3 project list` CLI subcommand:** The local API supports a read-only shell snapshot (`GET /api/orchestration/shell`, protocol 2) with projects, thread states and run IDs. The bot obtains a short-lived `orchestration:read` bearer via `t3 auth session issue` and uses only loopback, without browser cookies or internal database access. Explicit project entries remain available for CLI fallback.
+2. **Polling:** One snapshot per interval (default 30s) avoids launching a CLI process per project. Run IDs and completion timestamps detect short turns, but polling can report only the most recent of several turns completed on the same thread between snapshots.
 3. **MCP tools are session-scoped:** Rich MCP tools (`t3_thread_list`, `t3_project_list`, etc.) are available only inside an active T3 agent session via `t3 acp-mcp-bridge`, not to an independent daemon.
 
 ---

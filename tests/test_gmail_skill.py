@@ -15,6 +15,7 @@ from t3_companion.integrations.gmail_client import (
     parse_gmail_api_message,
     scrub_sensitive_text,
 )
+from t3_companion.skills.gmail_skill import GmailSkill
 from t3_companion.transport.dry_run import DryRunBotClient, DryRunTransport
 
 
@@ -72,6 +73,51 @@ class GmailSkillTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(msg.sender_email, "billing@netcup.de")
         self.assertEqual(msg.body_text, "Invoice #42 ready")
+
+    async def test_daily_mail_repeats_latest_ten_and_reports_empty_inbox(self) -> None:
+        messages = [
+            GmailMessage(
+                message_id=f"m{i}", thread_id=f"t{i}", sender_name="Example",
+                sender_email="sender@example.org", subject=f"Subject {i}",
+                snippet="", body_text="", received_at=1700000000 + i,
+                labels=["CATEGORY_PROMOTIONS"],
+            ) for i in range(12)
+        ]
+        cfg = CompanionConfig()
+        cfg.app.dry_run = True
+        cfg.app.data_dir = ":memory:"
+        cfg.telegram.allowed_user_ids = [1001]
+        cfg.gmail.enabled = cfg.gmail.daily_digest_enabled = True
+        engine = build_engine_from_config(cfg, gmail_client=_FakeGmailClient(messages))
+        await engine.start()
+        try:
+            skill = engine.registry.get_skill("gmail")
+            assert isinstance(skill, GmailSkill)
+            assert isinstance(engine.bot_client, DryRunBotClient)
+            assert isinstance(engine.transport, DryRunTransport)
+            engine.storage.set_setting("gmail_last_sync_epoch", str(int(time.time())))
+            await engine.transport.inject_text("/mail 10", user_id=1001, chat_id=1001)
+            expected = engine.bot_client.sent[-1].message
+            self.assertIn("Последние 10 писем", expected.text)
+            self.assertIn("Subject 11", expected.text)
+            self.assertNotIn("Subject 0", expected.text)
+            with self.assertLogs("t3_companion.skills.gmail_skill", level="INFO") as logs:
+                for _ in range(2):
+                    await skill._run_daily_digest({})
+                    self.assertEqual(engine.bot_client.sent[-1].message, expected)
+                self.assertEqual(len(engine.bot_client.sent), 3)
+                messages.clear()
+                await skill._run_daily_digest({})
+                self.assertIn("📭", engine.bot_client.sent[-1].message.text)
+                engine.storage.set_setting("notifications_enabled", "false")
+                await skill._run_daily_digest({})
+                self.assertEqual(len(engine.bot_client.sent), 4)
+            self.assertIn("sent", logs.output[0])
+            self.assertIn("suppressed", logs.output[-1])
+            self.assertNotIn("Subject", str(logs.output))
+        finally:
+            await engine.stop()
+            engine.storage.close()
 
     async def test_rule_based_digest_dedup_and_inline_triage(self) -> None:
         now = time.time()
@@ -150,9 +196,7 @@ class GmailSkillTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("🟡 Интересное", digest)
             self.assertIn("Отфильтровано несущественных писем: 1", digest)
 
-            # Incremental daily digest deduplicates already-seen messages
-            from t3_companion.skills.gmail_skill import GmailSkill
-
+            # Explicit incremental digests still deduplicate already-seen messages.
             gmail_skill = engine.registry.get_skill("gmail")
             assert isinstance(gmail_skill, GmailSkill)
             first_inc = await gmail_skill.build_digest(incremental=True)

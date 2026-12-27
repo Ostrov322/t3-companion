@@ -165,6 +165,7 @@ _MIGRATIONS: list[tuple[int, str]] = [
         );
         """,
     ),
+    (4, "ALTER TABLE t3_thread_snapshots ADD COLUMN run_id TEXT NOT NULL DEFAULT '';"),
 ]
 
 
@@ -259,11 +260,15 @@ class SQLiteStorage:
     # --- KV Settings ---
 
     def get_setting(self, key: str, default: str | None = None) -> str | None:
+        setting = self.get_setting_with_timestamp(key)
+        return setting[0] if setting else default
+
+    def get_setting_with_timestamp(self, key: str) -> tuple[str, float] | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT value FROM kv_settings WHERE key = ?", (key,)
+                "SELECT value, updated_at FROM kv_settings WHERE key = ?", (key,)
             ).fetchone()
-            return str(row["value"]) if row else default
+            return (str(row["value"]), float(row["updated_at"])) if row else None
 
     def set_setting(self, key: str, value: str) -> None:
         with self._lock:
@@ -671,21 +676,23 @@ class SQLiteStorage:
         status: str,
         link: str,
         updated_at: str,
+        run_id: str = "",
     ) -> None:
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO t3_thread_snapshots(
-                    thread_id, project_name, title, status, link, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    thread_id, project_name, title, status, link, updated_at, run_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(thread_id) DO UPDATE SET
                     project_name=excluded.project_name,
                     title=excluded.title,
                     status=excluded.status,
                     link=excluded.link,
-                    updated_at=excluded.updated_at
+                    updated_at=excluded.updated_at,
+                    run_id=excluded.run_id
                 """,
-                (thread_id, project_name, title, status, link, updated_at),
+                (thread_id, project_name, title, status, link, updated_at, run_id),
             )
             self._conn.commit()
 

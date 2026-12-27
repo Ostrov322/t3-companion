@@ -202,8 +202,11 @@ class T3CodeConfig:
     enabled: bool = True
     cli_binary: str = "/opt/t3code/t3-0.1.11-linux-x64/t3"
     base_dir: str = ""
-    status_poll_interval_seconds: int = 0
-    notifications_enabled: bool = False
+    status_poll_interval_seconds: int = 30
+    notifications_enabled: bool = True
+    auto_discover_projects: bool = True
+    api_port: int = 3773
+    notification_projects: list[str] = field(default_factory=list)
     projects: list[T3ProjectEntry] = field(default_factory=list)
 
 
@@ -408,6 +411,19 @@ class CompanionConfig:
             )
         if self.monitor.hysteresis_samples < 1:
             raise ConfigError("monitor.hysteresis_samples must be >= 1")
+
+        t3 = self.t3_code
+        for key in ("enabled", "notifications_enabled", "auto_discover_projects"):
+            if not isinstance(getattr(t3, key), bool):
+                raise ConfigError(f"t3_code.{key} must be a boolean")
+        if type(t3.api_port) is not int or not 1 <= t3.api_port <= 65535:
+            raise ConfigError("t3_code.api_port must be in 1..65535")
+        if type(t3.status_poll_interval_seconds) is not int or t3.status_poll_interval_seconds < 0:
+            raise ConfigError("t3_code.status_poll_interval_seconds must be a non-negative integer")
+        if not isinstance(t3.notification_projects, list) or not all(
+            isinstance(name, str) and name.strip() for name in t3.notification_projects
+        ):
+            raise ConfigError("t3_code.notification_projects must be an array of non-empty names")
 
         _validate_hhmm(self.gmail.daily_digest_time, "gmail.daily_digest_time")
         if not (1 <= self.gmail.latest_messages_limit <= 50):

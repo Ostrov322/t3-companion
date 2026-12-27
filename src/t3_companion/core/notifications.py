@@ -43,10 +43,21 @@ class NotificationManager:
 
     def is_notifications_enabled(self) -> bool:
         """Return False if user globally muted all proactive notifications."""
-        val = self._storage.get_setting("notifications_enabled")
-        if val is not None:
-            return val.lower() == "true"
-        return True
+        return self.notifications_enabled_since() is not None
+
+    def notifications_enabled_since(self) -> float | None:
+        """Return the last unmute time, zero if never muted, or None while muted."""
+        setting = self._storage.get_setting_with_timestamp("notifications_enabled")
+        if setting is None:
+            return 0.0
+        value, updated_at = setting
+        return updated_at if value.lower() == "true" else None
+
+    def set_notifications_enabled(self, enabled: bool) -> None:
+        # Repeated /unmute must not move the cutoff for events between polls.
+        if enabled != self.is_notifications_enabled():
+            self._storage.set_setting("notifications_enabled", "true" if enabled else "false")
+            logger.info("Global notifications %s", "enabled" if enabled else "muted")
 
     def is_quiet_hours(self, now: datetime | None = None) -> bool:
         """Return True if local time in configured timezone falls inside quiet hours."""
@@ -88,28 +99,30 @@ class NotificationManager:
     ) -> bool:
         """Send a notification if allowed by global mute, quiet hours, and deduplication window."""
         if not self.is_notifications_enabled():
-            logger.debug("Notification suppressed by global mute")
+            logger.info("Notification suppressed by global mute")
             return False
 
         if priority != Priority.CRITICAL and self.is_quiet_hours(now):
-            logger.debug("Notification suppressed by quiet hours (priority=%s)", priority)
+            logger.info("Notification suppressed by quiet hours (priority=%s)", priority)
             return False
 
         now_mono = time.monotonic()
         if dedup_key:
             last_sent = self._recent_dedup.get(dedup_key)
             if last_sent is not None and (now_mono - last_sent) < self._config.dedup_window_seconds:
-                logger.debug("Notification deduplicated (key=%s)", dedup_key)
+                logger.info("Notification suppressed: duplicate")
                 return False
-            self._recent_dedup[dedup_key] = now_mono
 
         targets = [chat_id] if chat_id is not None else self._default_chat_ids
         if not targets:
+            logger.info("Notification suppressed: no recipients")
             return False
 
         msg = OutgoingMessage(text=text, buttons=buttons or [])
         for target in targets:
             await self._deliver(target, msg)
+        if dedup_key:
+            self._recent_dedup[dedup_key] = now_mono
         return True
 
     async def evaluate_threshold_alert(
