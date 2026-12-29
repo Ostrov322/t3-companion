@@ -148,7 +148,7 @@ class T3CodeSkillTests(unittest.IsolatedAsyncioTestCase):
             await engine.stop()
             engine.storage.close()
 
-    async def test_global_mute_pauses_polling_without_replaying_completions(self) -> None:
+    async def test_t3_mute_pauses_polling_without_replaying_completions(self) -> None:
         running = parse_t3_threads_json('[{"threadId":"known","status":"running"}]', "demo")[0]
         adapter = _FakeT3Adapter([running])
         poll = AsyncMock(wraps=adapter.list_all_threads)
@@ -338,20 +338,25 @@ class T3CodeSkillTests(unittest.IsolatedAsyncioTestCase):
             notified_other = await skill.poll_status_transitions()
             self.assertEqual([t.project_name for t in notified_other], ["other"])
 
-            # Global /mute suppresses even 'other'
-            sent_before_mute = len(engine.bot_client.sent)
+            # /mute pauses all T3 projects, not other proactive messages.
             await engine.transport.inject_text("/mute", user_id=1001, chat_id=1001)
-            self.assertFalse(engine.notifications.is_notifications_enabled())
-            self.assertFalse(await engine.notifications.notify("should be muted"))
-            # Only the reply to /mute itself was sent
-            self.assertEqual(len(engine.bot_client.sent), sent_before_mute + 1)
+            resume = engine.bot_client.sent[-1].message.buttons[0][0].callback_data
+            self.assertTrue(engine.notifications.is_t3_muted())
+            self.assertTrue(engine.notifications.is_notifications_enabled())
+            self.assertTrue(await engine.notifications.notify("server alert"))
+            self.assertIn("/unmute", (await skill.render_projects()).text)
 
-            # Inline button unmutes 'demo', /unmute restores global notifications
+            # The project, T3-wide, and global switches are independent.
             await engine.transport.inject_callback(
                 "t3_code:toggle_mute:demo", user_id=1001, chat_id=1001
             )
             self.assertFalse(skill.is_project_muted("demo"))
-            await engine.transport.inject_text("/unmute", user_id=1001, chat_id=1001)
+            self.assertTrue(engine.notifications.is_t3_muted())
+            await engine.transport.inject_text("/settings notify off", user_id=1001, chat_id=1001)
+            await engine.transport.inject_text("/settings notify on", user_id=1001, chat_id=1001)
+            self.assertTrue(engine.notifications.is_t3_muted())
+            await engine.transport.inject_callback(resume, user_id=1001, chat_id=1001)
+            self.assertFalse(engine.notifications.is_t3_muted())
             self.assertTrue(engine.notifications.is_notifications_enabled())
         finally:
             await engine.stop()

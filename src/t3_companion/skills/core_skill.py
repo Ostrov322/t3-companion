@@ -50,13 +50,13 @@ class CoreSkill(BaseSkill):
             ),
             CommandSpec(
                 "mute",
-                "Mute all proactive notifications or a specific T3 Code project",
+                "Mute T3 Code agent alerts for all projects or one project",
                 PermissionLevel.ACTION,
                 usage="[project_name]",
             ),
             CommandSpec(
                 "unmute",
-                "Unmute all notifications or a specific T3 Code project",
+                "Unmute T3 Code agent alerts for all projects or one project",
                 PermissionLevel.ACTION,
                 usage="[project_name]",
             ),
@@ -279,6 +279,7 @@ class CoreSkill(BaseSkill):
         assert self.runtime is not None
         tz = self.runtime.storage.get_setting("timezone") or self.runtime.config.app.timezone
         notify_on = self.runtime.notifications.is_notifications_enabled()
+        t3_muted = self.runtime.notifications.is_t3_muted()
         quiet = self._is_quiet_enabled()
         q_start = (
             self.runtime.storage.get_setting("quiet_hours_start")
@@ -310,7 +311,8 @@ class CoreSkill(BaseSkill):
                 "⚙️ Assistant Settings\n\n"
                 f"• Language: {self.lang.upper()}\n"
                 f"• Timezone: {tz}\n"
-                f"• Notifications: {'🔔 ON' if notify_on else '🔕 MUTED (/unmute)'}\n"
+                f"• Global notifications: {'🔔 ON' if notify_on else '🔕 OFF (/settings notify on)'}\n"
+                f"• T3 agent alerts: {'🔕 MUTED (/unmute)' if t3_muted else '🔔 ON (/mute)'}\n"
                 f"• Muted T3 projects: {muted_projects_str}\n"
                 f"• Quiet hours: {'ON' if quiet else 'OFF'} ({q_start}–{q_end})\n"
                 f"• Long-term memory: {'ON' if mem else 'OFF'}\n"
@@ -328,7 +330,8 @@ class CoreSkill(BaseSkill):
                 "⚙️ Настройки ассистента\n\n"
                 f"• Язык: {self.lang.upper()}\n"
                 f"• Часовой пояс: {tz}\n"
-                f"• Все уведомления: {'🔔 вкл' if notify_on else '🔕 отключены (/unmute)'}\n"
+                f"• Общие уведомления: {'🔔 вкл' if notify_on else '🔕 выкл (/settings notify on)'}\n"
+                f"• Агенты T3: {'🔕 выкл (/unmute)' if t3_muted else '🔔 вкл (/mute)'}\n"
                 f"• Заглушенные проекты T3: {muted_projects_str}\n"
                 f"• Тихие часы: {'вкл' if quiet else 'выкл'} ({q_start}–{q_end})\n"
                 f"• Долговременная память: {'вкл' if mem else 'выкл'}\n"
@@ -383,28 +386,31 @@ class CoreSkill(BaseSkill):
     async def _handle_mute(self, req: CommandRequest, *, muted: bool) -> OutgoingMessage:
         assert self.runtime is not None
         if not req.args:
-            self.runtime.notifications.set_notifications_enabled(not muted)
+            self.runtime.notifications.set_t3_muted(muted)
             if muted:
                 return OutgoingMessage(
                     text=self.t(
-                        en="🔕 All proactive notifications muted. T3 polling paused.\nManual commands still work. Re-enable with /unmute.",
-                        ru="🔕 Все уведомления отключены. Фоновый опрос T3 приостановлен.\nРучные команды продолжают работать. Вернуть уведомления: /unmute",
+                        en="🔕 T3 agent alerts and polling paused. Resume with /unmute.\nMail and other notifications are unchanged.",
+                        ru="🔕 Опрос T3 и уведомления об агентах на паузе. Вернуть: /unmute.\nПочта и другие уведомления не затронуты.",
                     ),
                     buttons=[
                         [
                             InlineButton(
-                                self.t(en="🔔 Unmute notifications", ru="🔔 Включить уведомления"),
-                                callback_data="core:toggle_notifications:",
+                                self.t(en="🔔 Resume T3 alerts", ru="🔔 Включить уведомления T3"),
+                                callback_data="core:cmd:unmute",
                             )
                         ]
                     ],
                 )
-            return OutgoingMessage(
-                text=self.t(
-                    en="🔔 Proactive notifications re-enabled.",
-                    ru="🔔 Проактивные уведомления бота снова включены.",
-                )
-            )
+            if not self.runtime.notifications.is_notifications_enabled():
+                return OutgoingMessage(text=self.t(
+                    en="T3 unmuted. Global notifications are still off: /settings notify on",
+                    ru="Пауза T3 снята. Общие уведомления всё ещё отключены: /settings notify on",
+                ))
+            return OutgoingMessage(text=self.t(
+                en="🔔 T3 agent notifications resumed.",
+                ru="🔔 Уведомления об агентах T3 снова включены.",
+            ))
 
         project_arg = req.args_text.strip()
         from t3_companion.skills.t3_code_skill import T3CodeSkill

@@ -74,8 +74,8 @@ Measured on Debian 13 (Linux 6.12, Python 3.13.5, 4 vCPU, 8 GiB RAM) via `PYTHON
 | `/remind <when> <text>` | `ACTION` | Persistent one-shot reminder (`30m`, `3d`, `tomorrow 10:00`, `YYYY-MM-DD HH:MM`) |
 | `/tasks` | `READ` | Active reminders and background schedules with cancel buttons |
 | `/settings` | `ACTION` | Live EN/RU language toggle, timezone, global mute, quiet hours, memory toggle, non-secret JSON export |
-| `/mute [project]` | `ACTION` | Globally mute all proactive notifications, or mute T3 Code alerts for a specific project |
-| `/unmute [project]` | `ACTION` | Re-enable global notifications or a muted T3 Code project (also toggleable via inline buttons in `/projects`) |
+| `/mute [project]` | `ACTION` | Pause T3 Code agent alerts and polling, or mute one project. Mail and other notifications are unaffected. |
+| `/unmute [project]` | `ACTION` | Resume T3 Code agent alerts or unmute a specific project (also available in `/projects`) |
 | `/memory` | `ACTION` / `CONFIRM` | Explicit user memory (`list`, `add`, `search` via FTS5, `delete`, `clear`, `export`) |
 | `/cancel` | `ACTION` | Cancel pending confirmation prompts |
 

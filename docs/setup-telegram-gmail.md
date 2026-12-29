@@ -35,7 +35,7 @@ Edit `config.toml`:
 - Set `app.timezone` to your explicit IANA timezone (e.g., `"Europe/Moscow"` or `"Europe/Berlin"`).
 - Review `browser.novnc_url` and `t3_code.cli_binary`. By default the bot polls the local T3 service on port `3773` every 30 seconds. Set `t3_code.api_port` if needed. The service user needs access to the matching T3 home and CLI for a short-lived `orchestration:read` session.
 - `t3_code.notification_projects = []` includes all current and future projects. To limit alerts, set e.g. `notification_projects = ["Demo", "Work"]` under `[t3_code]` and restart. Names match `/projects` without regard to case. This does not hide projects from manual commands. `/mute <project>` can narrow alerts further; `/unmute` cannot override the config.
-- Global `/mute` also pauses background T3 requests. Manual commands still work. `/unmute` resumes polling on the next interval without replaying completions from the pause. Muting a single project does not pause polling.
+- `/mute` pauses only T3 Code agent alerts and background T3 requests; scheduled mail and other notifications are unaffected. Manual commands still work. `/unmute` resumes polling on the next interval without replaying completions from the pause. Muting a single project does not pause polling.
 - Optional `[[t3_code.projects]]` entries provide display aliases by workspace path and a fallback for CLI-only installations. Set `auto_discover_projects = false` to use only these entries, or `notifications_enabled = false` to disable background checks.
 
 Store the token in an environment file (or export it before running):
@@ -107,7 +107,7 @@ You can run Discord **instead of** Telegram (`telegram.enabled = false`, `discor
    PYTHONPATH=src python3 -m t3_companion gmail-auth --config config.toml
    ```
 6. Open the printed URL in your browser, approve read-only access, and paste the `code` query parameter. The refresh token is saved with `chmod 600`.
-7. Set `gmail.daily_digest_enabled = true` to receive `/mail` at 10:00 local time. This repeats the latest messages (`gmail.latest_messages_limit`, default 10) even if none are new and reports an empty inbox. Global mute and quiet hours still apply. `/digest` remains the manual filtered summary.
+7. Set `gmail.daily_digest_enabled = true` to receive `/mail` at 10:00 local time. This repeats the latest messages (`gmail.latest_messages_limit`, default 10) even if none are new and reports an empty inbox. Only the global `/settings notify off` switch and quiet hours suppress delivery, not `/mute`. `/digest` remains the manual filtered summary.
 
 ---
 

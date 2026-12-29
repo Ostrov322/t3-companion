@@ -41,20 +41,35 @@ class NotificationManager:
         self._default_chat_ids = list(default_chat_ids)
         self._recent_dedup: dict[str, float] = {}
 
-    def is_notifications_enabled(self) -> bool:
-        """Return False if user globally muted all proactive notifications."""
-        return self.notifications_enabled_since() is not None
-
-    def notifications_enabled_since(self) -> float | None:
-        """Return the last unmute time, zero if never muted, or None while muted."""
-        setting = self._storage.get_setting_with_timestamp("notifications_enabled")
+    def _enabled_since(self, key: str) -> float | None:
+        """Return the last enable time, zero by default, or None while disabled."""
+        setting = self._storage.get_setting_with_timestamp(key)
         if setting is None:
             return 0.0
         value, updated_at = setting
         return updated_at if value.lower() == "true" else None
 
-    def set_notifications_enabled(self, enabled: bool) -> None:
+    def is_notifications_enabled(self) -> bool:
+        return self._enabled_since("notifications_enabled") is not None
+
+    def is_t3_muted(self) -> bool:
+        return self._enabled_since("t3_notifications_enabled") is None
+
+    def t3_notifications_enabled_since(self) -> float | None:
+        """Both switches must be on; skip events from either pause."""
+        t3 = self._enabled_since("t3_notifications_enabled")
+        if t3 is None:
+            return None
+        general = self._enabled_since("notifications_enabled")
+        return None if general is None else max(t3, general)
+
+    def set_t3_muted(self, muted: bool) -> None:
         # Repeated /unmute must not move the cutoff for events between polls.
+        if muted != self.is_t3_muted():
+            self._storage.set_setting("t3_notifications_enabled", "false" if muted else "true")
+            logger.info("T3 agent notifications %s", "muted" if muted else "enabled")
+
+    def set_notifications_enabled(self, enabled: bool) -> None:
         if enabled != self.is_notifications_enabled():
             self._storage.set_setting("notifications_enabled", "true" if enabled else "false")
             logger.info("Global notifications %s", "enabled" if enabled else "muted")

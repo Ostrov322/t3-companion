@@ -178,7 +178,13 @@ class T3CodeSkill(BaseSkill):
         assert self.runtime is not None and self._adapter is not None
         info = await self._adapter.get_service_info()
         projects = await self._adapter.list_projects()
-        global_on = self.runtime.notifications.is_notifications_enabled()
+        notifications = self.runtime.notifications
+        if not notifications.is_notifications_enabled():
+            alert_status = self.t(en="🔕 OFF (/settings notify on)", ru="🔕 ВЫКЛ (/settings notify on)")
+        elif notifications.is_t3_muted():
+            alert_status = self.t(en="🔕 PAUSED (/unmute)", ru="🔕 ПАУЗА (/unmute)")
+        else:
+            alert_status = self.t(en="🔔 ON", ru="🔔 ВКЛ")
         cli_badge = (
             self.t(en="🟢 available", ru="🟢 доступен")
             if info.available
@@ -190,8 +196,8 @@ class T3CodeSkill(BaseSkill):
                 ru=f"📁 Проекты T3 Code ({info.version}, CLI: {cli_badge})",
             ),
             self.t(
-                en=f"Global notifications: {'🔔 ON' if global_on else '🔕 MUTED (/unmute)'}\n",
-                ru=f"Общие уведомления: {'🔔 ВКЛ' if global_on else '🔕 ВЫКЛ (/unmute)'}\n",
+                en=f"T3 agent notifications: {alert_status}\n",
+                ru=f"Уведомления об агентах T3: {alert_status}\n",
             ),
         ]
         buttons: list[list[InlineButton]] = []
@@ -212,7 +218,7 @@ class T3CodeSkill(BaseSkill):
                 bell = (
                     self.t(en="🔕 muted", ru="🔕 заглушен")
                     if muted
-                    else self.t(en="🔔 alerts on", ru="🔔 уведомления вкл")
+                    else self.t(en="allowed", ru="разрешены")
                 )
                 lines.append(f"• {p.name} ({bell}) — {p.path}")
                 if len(buttons) < 5 and len(f"t3_code:toggle_mute:{p.name}".encode()) <= 64:
@@ -226,8 +232,8 @@ class T3CodeSkill(BaseSkill):
                     )
             lines.append(
                 self.t(
-                    en="\nQuick commands: /mute <project>, /unmute <project>, /mute (all)",
-                    ru="\nБыстрое управление: /mute <проект>, /unmute <проект>, /mute (все)",
+                    en="\nQuick commands: /mute <project>, /unmute <project>, /mute (all T3 projects)",
+                    ru="\nБыстрое управление: /mute <проект>, /unmute <проект>, /mute (все проекты T3)",
                 )
             )
         return OutgoingMessage(text="\n".join(lines), buttons=buttons)
@@ -306,9 +312,9 @@ class T3CodeSkill(BaseSkill):
     async def poll_status_transitions(self) -> list[T3ThreadSummary]:
         """Detect thread state transitions (completed / failed / waiting) and notify once."""
         assert self.runtime is not None and self._adapter is not None
-        enabled_since = self.runtime.notifications.notifications_enabled_since()
+        enabled_since = self.runtime.notifications.t3_notifications_enabled_since()
         if enabled_since is None:
-            return []  # Global mute: no discovery, CLI calls or snapshot updates.
+            return []  # T3 or global mute: no discovery, CLI calls or snapshot updates.
         started = time.time()
         threads = await self._adapter.list_all_threads(limit_per_project=None)
         storage = self.runtime.storage
@@ -355,6 +361,10 @@ class T3CodeSkill(BaseSkill):
 
     async def _notify_transition(self, t: T3ThreadSummary) -> bool:
         assert self.runtime is not None
+        # A /mute may have arrived while awaiting the snapshot or an earlier delivery.
+        if self.runtime.notifications.is_t3_muted():
+            logger.info("T3 notification skipped: T3 muted during poll")
+            return False
         if not self.project_allowed(t.project_name):
             logger.info("T3 notification skipped: project %r excluded by config", t.project_name)
             return False
