@@ -132,6 +132,10 @@ class CoreSkill(BaseSkill):
             cur = self.runtime.notifications.is_notifications_enabled()
             self.runtime.notifications.set_notifications_enabled(not cur)
             return self._render_settings()
+        if req.action == "toggle_pr":
+            alerts = self.runtime.notifications
+            alerts.set_pr_muted(not alerts.is_pr_muted())
+            return self._render_settings()
         if req.action == "toggle_quiet":
             cur = self._is_quiet_enabled()
             self.runtime.storage.set_setting("quiet_hours_enabled", "false" if cur else "true")
@@ -182,6 +186,8 @@ class CoreSkill(BaseSkill):
             row2.append(
                 InlineButton(self.t(en="🤖 T3 Threads", ru="🤖 Треды T3"), callback_data="core:cmd:threads")
             )
+        if reg.resolve_command("pr") and self.runtime.config.github_pr.enabled:
+            row2.append(InlineButton("🔀 PR", callback_data="core:cmd:pr"))
         if row2:
             rows.append(row2)
 
@@ -381,6 +387,11 @@ class CoreSkill(BaseSkill):
                 ),
             ],
         ]
+        if self.runtime.config.github_pr.enabled or self.runtime.config.local_notify.enabled:
+            muted = self.runtime.notifications.is_pr_muted()
+            status = self.t(en="🔕 Muted", ru="🔕 Пауза") if muted else self.t(en="🔔 On", ru="🔔 Вкл")
+            text += f"\n\nGitHub PR: {status} — /pr mute | /pr unmute"
+            buttons.append([InlineButton(f"GitHub PR: {status}", callback_data="core:toggle_pr:")])
         return OutgoingMessage(text=text, buttons=buttons)
 
     async def _handle_mute(self, req: CommandRequest, *, muted: bool) -> OutgoingMessage:

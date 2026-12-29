@@ -32,6 +32,7 @@ flowchart TB
     Engine --> S3["Reminders\n/remind /tasks"]
     Engine --> S4["Gmail (Read-Only)\n/mail /digest /unread"]
     Engine --> S5["Browser on Demand\n/browser /gemini /stopbrowser"]
+    Engine --> PR["GitHub PR alerts + local notify hook\n/pr"]
     Engine --> S6["T3 Code (Read-Only)\n/projects /threads /agents"]
 ```
 
@@ -68,6 +69,7 @@ Measured on Debian 13 (Linux 6.12, Python 3.13.5, 4 vCPU, 8 GiB RAM) via `PYTHON
 | `/projects` | `READ` | Discovered T3 Code projects, CLI status, and one-tap per-project mute/unmute buttons |
 | `/threads` | `READ` | Recent T3 Code threads with clickable links |
 | `/agents` | `READ` | Running, waiting, and recently finished T3 Code agents |
+| `/pr [watch <url> \| unwatch <url> \| check \| mute \| unmute]` | `ACTION` | [GitHub PR monitoring](docs/github-pr.md): checks, comments, reviews, conflicts and merge/close, independent of `/mute` |
 | `/news [all\|rss\|x\|@handle]` | `READ` / `ACTION` | Opt-in AI news digest (RSS/YouTube + Official X API v2) or quick-subscribe via `/news @handle` / `/news add <url> [name]` |
 | `/subs` | `READ` | List all active X author and RSS/YouTube subscriptions with one-tap unsubscribe buttons |
 | `/unsub <@handle\|url\|name>` | `ACTION` | Unsubscribe from an X author or RSS feed (takes effect immediately without restarting) |
@@ -137,6 +139,7 @@ Full step-by-step setup (Telegram BotFather, Cloudflare Webhook, Gmail OAuth 2.0
 | [docs/research.md](docs/research.md) | VPS audit, `t3-vps-tools` reuse, official T3 Code CLI & Telegram transport analysis |
 | [docs/architecture.md](docs/architecture.md) | Core subsystems, SQLite schema, and skill lifecycle |
 | [docs/security.md](docs/security.md) | Threat model, permissions, secret handling, and prompt-injection defense |
+| [docs/github-pr.md](docs/github-pr.md) | GitHub monitoring, rate limits, agent CLI and loopback hook |
 | [docs/setup-telegram-gmail.md](docs/setup-telegram-gmail.md) | Telegram, Webhook, Gmail OAuth 2.0, systemd, backup & rollback guide |
 | [docs/writing-skills.md](docs/writing-skills.md) | Adding new skills without modifying core |
 | [docs/roadmap.md](docs/roadmap.md) | Delivery phases (Phase 0–6) |

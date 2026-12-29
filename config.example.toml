@@ -122,6 +122,23 @@ notification_projects = []             # All by default; e.g. ["demo", "Work"] (
 # name = "my-workspace"
 # path = "/path/to/your/workspace"
 
+[github_pr]
+enabled = false                         # Opt in to GitHub PR alerts
+poll_interval_seconds = 60
+sync_t3_threads = true                  # Reuse T3 polls; /pr check also refreshes links manually
+max_watched_prs = 20
+notify_bot_comments = true
+token_env = "GH_TOKEN"                 # Optional; prefer a read-only token
+token_file = ""                        # Private plain token or GH_TOKEN=... file, never sourced
+
+[local_notify]
+enabled = false                         # Optional authenticated agent-to-bot hook
+listen_host = "127.0.0.1"
+listen_port = 8788
+token_env = "T3_COMPANION_LOCAL_NOTIFY_TOKEN"
+token_file = ""                        # Default: auto-create data_dir/local_notify.token (0600)
+max_body_bytes = 16384
+
 [news]
 enabled = false                        # Opt-in AI news digest (/news)
 daily_digest_enabled = false           # Opt-in daily scheduled news summary

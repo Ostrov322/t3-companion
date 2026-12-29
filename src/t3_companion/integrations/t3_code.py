@@ -13,9 +13,34 @@ from typing import Any, Protocol
 from urllib.parse import quote
 
 from t3_companion.config import T3CodeConfig, T3ProjectEntry
+from t3_companion.integrations.github_pr import PRRef
 from t3_companion.logging_setup import GLOBAL_REDACTOR
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True, frozen=True)
+class T3LinkedPR:
+    ref: PRRef
+    watching: bool
+
+
+def _linked_prs(item: dict[str, Any]) -> tuple[T3LinkedPR, ...]:
+    links: dict[str, T3LinkedPR] = {}
+    entries = item.get("pullRequests")
+    if not isinstance(entries, list):
+        entries = []
+    for pr in [*entries, item.get("linkedPullRequest")]:
+        if not isinstance(pr, dict) or pr.get("host", "github.com") != "github.com":
+            continue
+        try:
+            ref = PRRef.parse(str(pr.get("url") or f"{pr['repository']}#{pr['number']}"))
+        except (KeyError, ValueError):
+            continue
+        watching = pr.get("watch") is not None
+        if watching or ref.key not in links:
+            links[ref.key] = T3LinkedPR(ref, watching)
+    return tuple(links.values())
 
 
 @dataclass(slots=True, frozen=True)
@@ -34,6 +59,7 @@ class T3ThreadSummary:
     updated_at: str
     run_id: str = ""
     completed_at: str = ""
+    pull_requests: tuple[T3LinkedPR, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -88,6 +114,7 @@ def _summary(item: dict[str, Any], project_name: str, environment_id: str = "") 
         updated_at=str(item.get("updatedAt") or ""),
         run_id=str(item.get("latestRunId") or ""),
         completed_at=str(item.get("latestRunCompletedAt") or ""),
+        pull_requests=_linked_prs(item),
     )
 
 

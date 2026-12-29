@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import http.client
+import json
 import os
 import signal
 import sys
@@ -16,6 +18,7 @@ from t3_companion.core.engine import build_engine_from_config
 from t3_companion.integrations.gmail_client import OfficialGmailClient
 from t3_companion.logging_setup import setup_logging
 from t3_companion.transport.dry_run import DryRunTransport
+from t3_companion.transport.local_notify import LocalNotifyServer, post_notification
 
 
 def _load_or_default_config(path: str | None, *, require_secrets: bool, dry_run: bool) -> CompanionConfig:
@@ -43,10 +46,17 @@ async def _run_daemon(config: CompanionConfig) -> int:
         except NotImplementedError:
             pass
 
-    await engine.start()
+    hook = None
+    if config.local_notify.enabled:
+        hook = LocalNotifyServer(config, engine.notifications, engine.storage)
     try:
+        await engine.start()
+        if hook:
+            await hook.start()
         await stop_event.wait()
     finally:
+        if hook:
+            await hook.stop()
         await engine.stop()
         engine.storage.close()
     return 0
@@ -189,6 +199,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_gmail = sub.add_parser("gmail-auth", help="Run read-only Gmail OAuth 2.0 setup")
     p_gmail.add_argument("-c", "--config", required=True, help="Path to config.toml")
 
+    notify = sub.add_parser("notify", help="Send a local agent notification via the running daemon")
+    notify.add_argument("-c", "--config", default=os.environ.get("T3_COMPANION_CONFIG", "config.toml"))
+    notify.add_argument("--category", choices=("pr", "general", "t3"), default="pr")
+    notify.add_argument("--priority", choices=("low", "normal", "high", "critical"), default="normal")
+    for option in ("title", "url", "url-label", "dedup-key", "pr", "message"):
+        notify.add_argument("--" + option)
+    notify.add_argument("text", nargs="?")
+
     p_bkp = sub.add_parser("backup", help="Perform an online SQLite database backup")
     p_bkp.add_argument("-c", "--config", required=True, help="Path to config.toml")
     p_bkp.add_argument("-o", "--output", required=True, help="Backup destination .db path")
@@ -203,6 +221,23 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.subcommand == "notify":
+            cfg = load_config(args.config)
+            message = args.message if args.message is not None else args.text
+            if message in (None, "-"):
+                if sys.stdin.isatty():
+                    parser.error("provide a message or pipe text via stdin")
+                message = sys.stdin.read(cfg.local_notify.max_body_bytes + 1)
+            fields = ("category", "priority", "title", "url", "url_label", "dedup_key", "pr")
+            payload = {key: getattr(args, key) for key in fields if getattr(args, key)}
+            try:
+                result = post_notification(cfg, dict(payload, message=message))
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                print(f"Local notify unavailable: {type(exc).__name__}", file=sys.stderr)
+                return 1
+            print(json.dumps(result))
+            return 0
+
         if args.subcommand == "check-config":
             cfg = _load_or_default_config(
                 args.config, require_secrets=args.require_secrets, dry_run=False

@@ -6,7 +6,7 @@ import json
 import sqlite3
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -166,7 +166,29 @@ _MIGRATIONS: list[tuple[int, str]] = [
         """,
     ),
     (4, "ALTER TABLE t3_thread_snapshots ADD COLUMN run_id TEXT NOT NULL DEFAULT '';"),
+    (5, """
+        CREATE TABLE IF NOT EXISTS pr_watches (
+            pr_key TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            state TEXT NOT NULL,
+            thread_link TEXT NOT NULL DEFAULT '',
+            agent_watching INTEGER NOT NULL DEFAULT 0,
+            snapshot_json TEXT NOT NULL DEFAULT '{}',
+            updated_at REAL NOT NULL DEFAULT 0
+        );
+    """),
 ]
+
+
+@dataclass(slots=True)
+class PRWatch:
+    key: str
+    source: str
+    state: str = "active"
+    thread_link: str = ""
+    agent_watching: bool = False
+    snapshot: dict[str, Any] = field(default_factory=dict)
+    updated_at: float = 0.0
 
 
 @dataclass(slots=True, frozen=True)
@@ -659,6 +681,30 @@ class SQLiteStorage:
                 ),
             )
             self._conn.commit()
+
+    # --- GitHub pull requests ---
+
+    def pr_watches(self) -> dict[str, PRWatch]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM pr_watches ORDER BY rowid").fetchall()
+        return {
+            r["pr_key"]: PRWatch(
+                r["pr_key"], r["source"], r["state"], r["thread_link"], bool(r["agent_watching"]),
+                json.loads(r["snapshot_json"]), r["updated_at"],
+            ) for r in rows
+        }
+
+    def save_pr_watch(self, watch: PRWatch) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO pr_watches(pr_key, source, state, thread_link, agent_watching,
+                                          snapshot_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(pr_key) DO UPDATE SET source=excluded.source, state=excluded.state,
+                       thread_link=excluded.thread_link, agent_watching=excluded.agent_watching,
+                       snapshot_json=excluded.snapshot_json, updated_at=excluded.updated_at""",
+                (watch.key, watch.source, watch.state, watch.thread_link, watch.agent_watching,
+                 json.dumps(watch.snapshot, separators=(",", ":")), watch.updated_at),
+            )
 
     # --- T3 Code Thread Snapshots ---
 

@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from t3_companion.config import NotificationsConfig
 from t3_companion.core.storage import SQLiteStorage
 from t3_companion.core.types import InlineButton, OutgoingMessage, Priority
+from t3_companion.logging_setup import GLOBAL_REDACTOR
 
 DeliverFunc = Callable[[int, OutgoingMessage], Awaitable[None]]
 
@@ -63,6 +64,19 @@ class NotificationManager:
         general = self._enabled_since("notifications_enabled")
         return None if general is None else max(t3, general)
 
+    def is_pr_muted(self) -> bool:
+        return self._enabled_since("pr_notifications_enabled") is None
+
+    def pr_notifications_enabled_since(self) -> float | None:
+        pr = self._enabled_since("pr_notifications_enabled")
+        general = self._enabled_since("notifications_enabled")
+        return None if pr is None or general is None else max(pr, general)
+
+    def set_pr_muted(self, muted: bool) -> None:
+        if muted != self.is_pr_muted():
+            self._storage.set_setting("pr_notifications_enabled", "false" if muted else "true")
+            logger.info("PR notifications %s", "muted" if muted else "enabled")
+
     def set_t3_muted(self, muted: bool) -> None:
         # Repeated /unmute must not move the cutoff for events between polls.
         if muted != self.is_t3_muted():
@@ -106,39 +120,62 @@ class NotificationManager:
         self,
         text: str,
         *,
+        category: str = "general",
         priority: Priority = Priority.NORMAL,
         dedup_key: str | None = None,
         buttons: list[list[InlineButton]] | None = None,
         chat_id: int | None = None,
         now: datetime | None = None,
     ) -> bool:
-        """Send a notification if allowed by global mute, quiet hours, and deduplication window."""
-        if not self.is_notifications_enabled():
-            logger.info("Notification suppressed by global mute")
-            return False
+        return await self.notify_result(
+            text, category=category, priority=priority, dedup_key=dedup_key, buttons=buttons,
+            chat_id=chat_id, now=now,
+        ) == "sent"
 
+    async def notify_result(
+        self,
+        text: str,
+        *,
+        category: str = "general",
+        priority: Priority = Priority.NORMAL,
+        dedup_key: str | None = None,
+        buttons: list[list[InlineButton]] | None = None,
+        chat_id: int | None = None,
+        now: datetime | None = None,
+    ) -> str:
+        """Use the same delivery policy for agent hooks and internal notifications."""
+        if category not in {"pr", "t3", "general"}:
+            raise ValueError("Unknown notification category")
+        if (not self.is_notifications_enabled() or (category == "pr" and self.is_pr_muted())
+                or (category == "t3" and self.is_t3_muted())):
+            logger.info("Notification suppressed: %s muted", category)
+            return "muted"
         if priority != Priority.CRITICAL and self.is_quiet_hours(now):
             logger.info("Notification suppressed by quiet hours (priority=%s)", priority)
-            return False
-
-        now_mono = time.monotonic()
-        if dedup_key:
-            last_sent = self._recent_dedup.get(dedup_key)
-            if last_sent is not None and (now_mono - last_sent) < self._config.dedup_window_seconds:
-                logger.info("Notification suppressed: duplicate")
-                return False
-
+            return "quiet_hours"
         targets = [chat_id] if chat_id is not None else self._default_chat_ids
         if not targets:
             logger.info("Notification suppressed: no recipients")
-            return False
-
-        msg = OutgoingMessage(text=text, buttons=buttons or [])
-        for target in targets:
-            await self._deliver(target, msg)
+            return "no_recipients"
         if dedup_key:
-            self._recent_dedup[dedup_key] = now_mono
-        return True
+            key = f"{category}:{dedup_key}"
+            ts = time.monotonic()
+            cutoff = ts - self._config.dedup_window_seconds
+            if len(self._recent_dedup) >= 512:
+                self._recent_dedup = {k: v for k, v in self._recent_dedup.items() if v > cutoff}
+            if key in self._recent_dedup and self._recent_dedup[key] > cutoff:
+                return "deduplicated"
+            # Reserve before awaiting delivery; a parallel hook must not repeat this event.
+            self._recent_dedup[key] = ts
+        try:
+            msg = OutgoingMessage(text=GLOBAL_REDACTOR.redact(text), buttons=buttons or [])
+            for target in targets:
+                await self._deliver(target, msg)
+        except BaseException:
+            if dedup_key and self._recent_dedup.get(key) == ts:
+                self._recent_dedup.pop(key, None)
+            raise
+        return "sent"
 
     async def evaluate_threshold_alert(
         self,

@@ -26,6 +26,7 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     # OpenAI / Anthropic / GitHub style keys
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     # Discord bot tokens (base64_id.timestamp.hmac)
     re.compile(r"\b[MN][A-Za-z0-9_-]{22,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b"),
 )

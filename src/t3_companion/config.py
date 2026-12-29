@@ -211,6 +211,47 @@ class T3CodeConfig:
 
 
 @dataclass(slots=True)
+class GitHubPRConfig:
+    enabled: bool = False
+    poll_interval_seconds: int = 60
+    sync_t3_threads: bool = True
+    token_env: str = "GH_TOKEN"
+    token_file: str = ""
+    notify_bot_comments: bool = True
+    max_watched_prs: int = 20
+
+    def get_token(self) -> str:
+        if not self.token_file:
+            return resolve_secret(self.token_env)
+        path = Path(self.token_file).expanduser()
+        if not path.is_file() or path.stat().st_mode & 0o077:
+            raise ConfigError("github_pr.token_file must be a private file (0600)")
+        # Read one literal assignment, never source a shell script.
+        lines = [line.strip() for line in path.read_text().splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+        if len(lines) == 1 and "=" not in lines[0]:
+            token = lines[0]
+        else:
+            prefix = self.token_env + "="
+            token = next((line[len(prefix):].strip().strip("\"'") for line in lines
+                          if line.startswith(prefix)), "")
+        if not token or not token.isascii() or any(c.isspace() for c in token):
+            raise ConfigError("Missing or invalid GitHub token in github_pr.token_file")
+        GLOBAL_REDACTOR.register(token)
+        return token
+
+
+@dataclass(slots=True)
+class LocalNotifyConfig:
+    enabled: bool = False
+    listen_host: str = "127.0.0.1"
+    listen_port: int = 8788
+    token_env: str = "T3_COMPANION_LOCAL_NOTIFY_TOKEN"
+    token_file: str = ""
+    max_body_bytes: int = 16384
+
+
+@dataclass(slots=True)
 class AIProviderEndpoint:
     base_url: str = ""
     api_key_env: str = ""
@@ -309,6 +350,8 @@ class CompanionConfig:
     gmail: GmailConfig = field(default_factory=GmailConfig)
     browser: BrowserConfig = field(default_factory=BrowserConfig)
     t3_code: T3CodeConfig = field(default_factory=T3CodeConfig)
+    github_pr: GitHubPRConfig = field(default_factory=GitHubPRConfig)
+    local_notify: LocalNotifyConfig = field(default_factory=LocalNotifyConfig)
     news: NewsConfig = field(default_factory=NewsConfig)
     ai: AIConfig = field(default_factory=AIConfig)
 
@@ -412,6 +455,27 @@ class CompanionConfig:
         if self.monitor.hysteresis_samples < 1:
             raise ConfigError("monitor.hysteresis_samples must be >= 1")
 
+        pr, hook = self.github_pr, self.local_notify
+        if not all(isinstance(v, bool) for v in (
+            pr.enabled, pr.sync_t3_threads, pr.notify_bot_comments, hook.enabled
+        )):
+            raise ConfigError("PR and local notify switches must be booleans")
+        for name, value, low, high in (
+            ("github_pr.poll_interval_seconds", pr.poll_interval_seconds, 30, 86400),
+            ("github_pr.max_watched_prs", pr.max_watched_prs, 1, 100),
+            ("local_notify.listen_port", hook.listen_port, 1024, 65535),
+            ("local_notify.max_body_bytes", hook.max_body_bytes, 1024, 65536),
+        ):
+            if type(value) is not int or not low <= value <= high:
+                raise ConfigError(f"{name} must be in {low}..{high}")
+        if hook.listen_host != "127.0.0.1":
+            raise ConfigError("local_notify.listen_host must be 127.0.0.1")
+        for section in (pr, hook):
+            if not isinstance(section.token_file, str) or not isinstance(section.token_env, str):
+                raise ConfigError("token_file and token_env must be strings")
+        if require_secrets and pr.enabled:
+            pr.get_token()
+
         t3 = self.t3_code
         for key in ("enabled", "notifications_enabled", "auto_discover_projects"):
             if not isinstance(getattr(t3, key), bool):
@@ -508,6 +572,10 @@ def load_config(path: str | Path, *, require_secrets: bool = False) -> Companion
             T3ProjectEntry(name=str(p["name"]), path=str(p["path"])) for p in raw_projects
         ]
 
+    if "github_pr" in raw:
+        _apply_section(config.github_pr, raw["github_pr"], "github_pr")
+    if "local_notify" in raw:
+        _apply_section(config.local_notify, raw["local_notify"], "local_notify")
     if "news" in raw:
         news_raw = dict(raw["news"])
         raw_feeds = news_raw.pop("rss_feeds", [])

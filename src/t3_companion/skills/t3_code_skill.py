@@ -11,6 +11,7 @@ from typing import Any
 from t3_companion.core.skill import BaseSkill, CallbackRequest, CommandRequest, SkillRuntime
 from t3_companion.core.types import (
     CommandSpec,
+    Event,
     HealthStatus,
     InlineButton,
     OutgoingMessage,
@@ -306,6 +307,12 @@ class T3CodeSkill(BaseSkill):
 
         return OutgoingMessage(text="\n".join(lines), buttons=buttons)
 
+    async def sync_pr_links(self) -> None:
+        """Explicit /pr check may refresh T3 links even when background polling is muted."""
+        assert self.runtime and self._adapter
+        threads = await self._adapter.list_all_threads(limit_per_project=None)
+        await self.runtime.event_bus.publish(Event("t3.snapshot", {"threads": threads}, self.name))
+
     async def _scheduled_poll(self, payload: dict[str, Any]) -> None:
         await self.poll_status_transitions()
 
@@ -317,6 +324,7 @@ class T3CodeSkill(BaseSkill):
             return []  # T3 or global mute: no discovery, CLI calls or snapshot updates.
         started = time.time()
         threads = await self._adapter.list_all_threads(limit_per_project=None)
+        await self.runtime.event_bus.publish(Event("t3.snapshot", {"threads": threads}, self.name))
         storage = self.runtime.storage
         prev = storage.get_t3_snapshots()
         notified: list[T3ThreadSummary] = []
@@ -388,6 +396,7 @@ class T3CodeSkill(BaseSkill):
         )
         sent = await self.runtime.notifications.notify(
             f"{label}\n[{t.project_name}] {t.title}",
+            category="t3",
             priority=prio,
             dedup_key=f"t3:{t.thread_id}:{t.status}:{t.run_id or t.updated_at}",
             buttons=btns,

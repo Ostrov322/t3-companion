@@ -28,6 +28,7 @@ from t3_companion.core.types import (
 )
 from t3_companion.integrations.ai_router import AIRouter
 from t3_companion.integrations.browser_runtime import BrowserRuntimeProtocol
+from t3_companion.integrations.github_pr import GitHubPRClientProtocol
 from t3_companion.integrations.gmail_client import GmailClientProtocol
 from t3_companion.integrations.news_clients import RSSClientProtocol, XAPIClientProtocol
 from t3_companion.integrations.system_metrics import SystemMetricsProvider
@@ -36,6 +37,7 @@ from t3_companion.skills import (
     BrowserSkill,
     CoreSkill,
     GmailSkill,
+    GitHubPRSkill,
     NewsSkill,
     RemindersSkill,
     ServerMonitorSkill,
@@ -578,6 +580,7 @@ def build_default_registry(
     *,
     metrics: SystemMetricsProvider | None = None,
     gmail_client: GmailClientProtocol | None = None,
+    github_client: GitHubPRClientProtocol | None = None,
     browser_runtime: BrowserRuntimeProtocol | None = None,
     t3_adapter: T3CodeAdapterProtocol | None = None,
     rss_client: RSSClientProtocol | None = None,
@@ -592,6 +595,7 @@ def build_default_registry(
     registry.register(GmailSkill(client=gmail_client, ai_router=ai_router))
     registry.register(BrowserSkill(browser_runtime=browser_runtime))
     registry.register(T3CodeSkill(adapter=t3_adapter))
+    registry.register(GitHubPRSkill(client=github_client))
     registry.register(NewsSkill(rss_client=rss_client, x_client=x_client))
     return registry
 
@@ -602,6 +606,7 @@ def build_engine_from_config(
     dry_run_echo: bool = False,
     metrics: SystemMetricsProvider | None = None,
     gmail_client: GmailClientProtocol | None = None,
+    github_client: GitHubPRClientProtocol | None = None,
     browser_runtime: BrowserRuntimeProtocol | None = None,
     t3_adapter: T3CodeAdapterProtocol | None = None,
     rss_client: RSSClientProtocol | None = None,
@@ -617,6 +622,7 @@ def build_engine_from_config(
     registry = build_default_registry(
         metrics=metrics,
         gmail_client=gmail_client,
+        github_client=github_client,
         browser_runtime=browser_runtime,
         t3_adapter=t3_adapter,
         rss_client=rss_client,
