@@ -20,6 +20,7 @@ from t3_companion.core.types import (
     ToolSpec,
 )
 from t3_companion.integrations.t3_code import (
+    PartialThreadList,
     T3CodeAdapterProtocol,
     T3CodeCLIAdapter,
     T3ThreadSummary,
@@ -307,11 +308,13 @@ class T3CodeSkill(BaseSkill):
 
         return OutgoingMessage(text="\n".join(lines), buttons=buttons)
 
-    async def sync_pr_links(self) -> None:
+    async def sync_pr_links(self) -> list[T3ThreadSummary]:
         """Explicit /pr check may refresh T3 links even when background polling is muted."""
         assert self.runtime and self._adapter
         threads = await self._adapter.list_all_threads(limit_per_project=None)
-        await self.runtime.event_bus.publish(Event("t3.snapshot", {"threads": threads}, self.name))
+        payload = {"threads": threads, "complete": not isinstance(threads, PartialThreadList)}
+        await self.runtime.event_bus.publish(Event("t3.snapshot", payload, self.name))
+        return threads
 
     async def _scheduled_poll(self, payload: dict[str, Any]) -> None:
         await self.poll_status_transitions()
@@ -323,8 +326,7 @@ class T3CodeSkill(BaseSkill):
         if enabled_since is None:
             return []  # T3 or global mute: no discovery, CLI calls or snapshot updates.
         started = time.time()
-        threads = await self._adapter.list_all_threads(limit_per_project=None)
-        await self.runtime.event_bus.publish(Event("t3.snapshot", {"threads": threads}, self.name))
+        threads = await self.sync_pr_links()
         storage = self.runtime.storage
         prev = storage.get_t3_snapshots()
         notified: list[T3ThreadSummary] = []
@@ -348,7 +350,8 @@ class T3CodeSkill(BaseSkill):
                 if changed and (old is None or enabled_since > self._last_poll):
                     # Include fast turns after /unmute, but not the backlog from the pause.
                     try:
-                        finished = datetime.fromisoformat(t.completed_at or t.updated_at).timestamp()
+                        timestamp = t.completed_at if t.status == "completed" else t.updated_at
+                        finished = datetime.fromisoformat(timestamp or t.updated_at).timestamp()
                     except ValueError:
                         finished = 0
                     changed = finished >= max(self._last_poll, enabled_since)
@@ -363,8 +366,9 @@ class T3CodeSkill(BaseSkill):
             )
         if historical:
             logger.info("T3 skipped %d historical thread notifications (baseline)", historical)
-        self._last_poll = started
-        storage.set_setting("t3_last_poll_start", str(started))
+        if not isinstance(threads, PartialThreadList):
+            self._last_poll = started
+            storage.set_setting("t3_last_poll_start", str(started))
         return notified
 
     async def _notify_transition(self, t: T3ThreadSummary) -> bool:

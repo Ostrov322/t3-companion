@@ -33,6 +33,16 @@ _INJECTION_MARKERS: tuple[re.Pattern[str], ...] = (
 )
 
 
+def _tool_arguments(value: Any) -> dict[str, Any]:
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else value
+    except json.JSONDecodeError:
+        raise ValueError("Invalid JSON in AI tool arguments") from None
+    if not isinstance(parsed, dict):
+        raise ValueError("AI tool arguments must be a JSON object")
+    return parsed
+
+
 def contains_injection_attempt(text: str) -> bool:
     """Detect common prompt-injection phrases inside untrusted input."""
     return any(p.search(text) for p in _INJECTION_MARKERS)
@@ -143,6 +153,8 @@ class OpenAICompatibleProvider:
             raise RuntimeError(
                 GLOBAL_REDACTOR.redact(f"OpenAI-compatible HTTP {exc.code}: {exc.reason}")
             ) from None
+        except urllib.error.URLError:
+            raise RuntimeError("Network request failed") from None
 
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
@@ -150,7 +162,7 @@ class OpenAICompatibleProvider:
         if tool_calls:
             fn = (tool_calls[0].get("function") or {})
             raw_args = fn.get("arguments", "{}")
-            args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args or {})
+            args = _tool_arguments(raw_args)
             return AIResponse(
                 provider=self.name,
                 model=model,
@@ -236,6 +248,8 @@ class GeminiAPIProvider:
             raise RuntimeError(
                 GLOBAL_REDACTOR.redact(f"Gemini API HTTP {exc.code}: {exc.reason}")
             ) from None
+        except urllib.error.URLError:
+            raise RuntimeError("Network request failed") from None
 
         cand = (data.get("candidates") or [{}])[0]
         parts = ((cand.get("content") or {}).get("parts") or [])
@@ -247,7 +261,7 @@ class GeminiAPIProvider:
                     model=model,
                     tool_call=ToolCallDecision(
                         tool_name=str(fc.get("name", "")),
-                        arguments=dict(fc.get("args") or {}),
+                        arguments=_tool_arguments(fc.get("args", {})),
                     ),
                 )
         text = "\n".join(str(p.get("text", "")) for p in parts if "text" in p).strip()

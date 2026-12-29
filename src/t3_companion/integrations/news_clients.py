@@ -291,6 +291,8 @@ class OfficialXAPIClient:
             raise RuntimeError(
                 GLOBAL_REDACTOR.redact(f"X API HTTP {exc.code}: {exc.reason}")
             ) from None
+        except urllib.error.URLError:
+            raise RuntimeError("Network request failed") from None
 
     async def _get_json(self, path: str, params: dict[str, str] | None = None) -> dict[str, Any]:
         return await asyncio.to_thread(self._api_get_sync, path, params)

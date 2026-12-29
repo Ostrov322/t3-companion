@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import tempfile
 import threading
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -177,6 +179,23 @@ _MIGRATIONS: list[tuple[int, str]] = [
             updated_at REAL NOT NULL DEFAULT 0
         );
     """),
+    # Old rows had no source. Discord snowflakes exceed the respective Telegram ID ranges.
+    (6, """
+        ALTER TABLE processed_updates RENAME TO legacy_updates;
+        CREATE TABLE processed_updates (
+            channel TEXT NOT NULL,
+            update_id INTEGER NOT NULL,
+            processed_at REAL NOT NULL,
+            PRIMARY KEY(channel, update_id)
+        ) WITHOUT ROWID;
+        INSERT INTO processed_updates SELECT
+            CASE WHEN update_id > 2147483647 THEN 'discord' ELSE 'telegram' END,
+            update_id, processed_at FROM legacy_updates;
+        DROP TABLE legacy_updates;
+        ALTER TABLE reminders ADD COLUMN channel TEXT NOT NULL DEFAULT 'telegram';
+        UPDATE reminders SET channel = 'discord' WHERE user_id >= 4503599627370496;
+    """),
+    (7, "ALTER TABLE gmail_messages ADD COLUMN digest_seen INTEGER NOT NULL DEFAULT 1;"),
 ]
 
 
@@ -224,6 +243,23 @@ class ReminderRecord:
     text: str
     due_at: float
     status: str
+    channel: str
+
+
+def backup_database(source: Path, destination: str | Path) -> Path:
+    """Snapshot a live database without running this release's migrations on it."""
+    dst = Path(destination).expanduser().resolve()
+    if dst == source.resolve() or (dst.exists() and dst.samefile(source)):
+        raise ValueError("Backup destination cannot be the source database")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as src:
+        with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+            snapshot = Path(tmp) / "snapshot.db"
+            with closing(sqlite3.connect(snapshot)) as out:
+                src.backup(out)
+            snapshot.chmod(0o600)
+            snapshot.replace(dst)
+    return dst
 
 
 class SQLiteStorage:
@@ -256,7 +292,7 @@ class SQLiteStorage:
         for version, sql in _MIGRATIONS:
             if version in applied:
                 continue
-            self._conn.executescript(sql)
+            self._conn.executescript("BEGIN;\n" + sql)
             self._conn.execute(
                 "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                 (version, time.time()),
@@ -308,26 +344,30 @@ class SQLiteStorage:
 
     # --- Update Deduplication ---
 
-    def mark_update_processed(self, update_id: int) -> bool:
+    def mark_update_processed(self, update_id: int, channel: str = "telegram") -> bool:
         """Return True if update_id is new and marked processed; False if duplicate."""
         with self._lock:
             cur = self._conn.execute(
-                "INSERT OR IGNORE INTO processed_updates(update_id, processed_at) VALUES (?, ?)",
-                (update_id, time.time()),
+                "INSERT OR IGNORE INTO processed_updates(channel, update_id, processed_at) VALUES (?, ?, ?)",
+                (channel, update_id, time.time()),
             )
             self._conn.commit()
             return cur.rowcount == 1
 
-    def get_last_update_id(self) -> int:
+    def get_last_update_id(self, channel: str = "telegram") -> int:
         with self._lock:
-            row = self._conn.execute("SELECT MAX(update_id) AS m FROM processed_updates").fetchone()
+            row = self._conn.execute(
+                "SELECT MAX(update_id) AS m FROM processed_updates WHERE channel = ?", (channel,)
+            ).fetchone()
             return int(row["m"]) if row and row["m"] is not None else 0
 
     def prune_processed_updates(self, keep_latest: int = 5000) -> int:
         with self._lock:
             cur = self._conn.execute(
-                "DELETE FROM processed_updates WHERE update_id NOT IN ("
-                "SELECT update_id FROM processed_updates ORDER BY update_id DESC LIMIT ?)",
+                "DELETE FROM processed_updates WHERE (channel, update_id) IN ("
+                "SELECT channel, update_id FROM (SELECT channel, update_id, "
+                "ROW_NUMBER() OVER (PARTITION BY channel ORDER BY update_id DESC) AS rank "
+                "FROM processed_updates) WHERE rank > ?)",
                 (keep_latest,),
             )
             self._conn.commit()
@@ -377,7 +417,7 @@ class SQLiteStorage:
                 "SELECT m.id, m.category, m.content, m.created_at "
                 "FROM memory_fts f JOIN memory_entries m ON m.id = f.rowid "
                 "WHERE memory_fts MATCH ? ORDER BY rank LIMIT ?",
-                (cleaned, limit),
+                (" ".join(f'"{word}"' for word in cleaned.split()), limit),
             ).fetchall()
             return [
                 MemoryEntry(
@@ -404,7 +444,7 @@ class SQLiteStorage:
     def export_user_data(self) -> dict[str, Any]:
         """Export non-secret user settings, memories, and mail rules."""
         return {
-            "settings": self.all_settings(),
+            "settings": {k: v for k, v in self.all_settings().items() if k != "news_pending"},
             "memories": [
                 {
                     "id": m.id,
@@ -504,14 +544,15 @@ class SQLiteStorage:
     # --- Reminders ---
 
     def add_reminder(
-        self, job_id: str, chat_id: int, user_id: int, text: str, due_at: float
+        self, job_id: str, chat_id: int, user_id: int, text: str, due_at: float,
+        channel: str = "telegram",
     ) -> ReminderRecord:
         now = time.time()
         with self._lock:
             cur = self._conn.execute(
-                "INSERT INTO reminders(job_id, chat_id, user_id, text, due_at, status, created_at) "
-                "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
-                (job_id, chat_id, user_id, text, due_at, now),
+                "INSERT INTO reminders(job_id, chat_id, user_id, text, due_at, status, created_at, channel) "
+                "VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+                (job_id, chat_id, user_id, text, due_at, now, channel),
             )
             self._conn.commit()
             return ReminderRecord(
@@ -522,12 +563,13 @@ class SQLiteStorage:
                 text=text,
                 due_at=due_at,
                 status="pending",
+                channel=channel,
             )
 
     def list_reminders(self, status: str = "pending") -> list[ReminderRecord]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, job_id, chat_id, user_id, text, due_at, status "
+                "SELECT id, job_id, chat_id, user_id, text, due_at, status, channel "
                 "FROM reminders WHERE status = ? ORDER BY due_at ASC",
                 (status,),
             ).fetchall()
@@ -539,7 +581,7 @@ class SQLiteStorage:
                     user_id=int(r["user_id"]),
                     text=str(r["text"]),
                     due_at=float(r["due_at"]),
-                    status=str(r["status"]),
+                    status=str(r["status"]), channel=str(r["channel"]),
                 )
                 for r in rows
             ]
@@ -555,7 +597,7 @@ class SQLiteStorage:
     def get_reminder(self, reminder_id: int) -> ReminderRecord | None:
         with self._lock:
             r = self._conn.execute(
-                "SELECT id, job_id, chat_id, user_id, text, due_at, status "
+                "SELECT id, job_id, chat_id, user_id, text, due_at, status, channel "
                 "FROM reminders WHERE id = ?",
                 (reminder_id,),
             ).fetchone()
@@ -568,7 +610,7 @@ class SQLiteStorage:
                 user_id=int(r["user_id"]),
                 text=str(r["text"]),
                 due_at=float(r["due_at"]),
-                status=str(r["status"]),
+                status=str(r["status"]), channel=str(r["channel"]),
             )
 
     # --- Gmail State & Sender Rules ---
@@ -576,7 +618,7 @@ class SQLiteStorage:
     def is_gmail_message_seen(self, message_id: str) -> bool:
         with self._lock:
             row = self._conn.execute(
-                "SELECT 1 FROM gmail_messages WHERE message_id = ?", (message_id,)
+                "SELECT 1 FROM gmail_messages WHERE message_id = ? AND digest_seen = 1", (message_id,)
             ).fetchone()
             return row is not None
 
@@ -591,16 +633,18 @@ class SQLiteStorage:
         received_at: float,
         snippet: str = "",
         notified: bool = False,
+        digest_seen: bool = True,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO gmail_messages(
                     message_id, thread_id, sender, subject, category,
-                    received_at, notified_at, snippet
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    received_at, notified_at, snippet, digest_seen
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(message_id) DO UPDATE SET
                     category=excluded.category,
+                    digest_seen=MAX(gmail_messages.digest_seen, excluded.digest_seen),
                     notified_at=COALESCE(gmail_messages.notified_at, excluded.notified_at)
                 """,
                 (
@@ -612,6 +656,7 @@ class SQLiteStorage:
                     received_at,
                     time.time() if notified else None,
                     snippet[:400],
+                    int(digest_seen),
                 ),
             )
             self._conn.commit()

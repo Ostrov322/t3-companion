@@ -71,6 +71,10 @@ class T3ServiceInfo:
     detail: str = ""
 
 
+class PartialThreadList(list[T3ThreadSummary]):
+    """Best-effort CLI results: missing threads are not evidence of removal."""
+
+
 class T3CodeAdapterProtocol(Protocol):
     """Read-only T3 Code integration interface."""
 
@@ -89,7 +93,7 @@ def parse_t3_threads_json(raw_json: str, project_name: str, limit: int | None = 
     """Parse JSON output of `t3 thread list --project <path> --json`."""
     data = json.loads(raw_json)
     if not isinstance(data, list):
-        return []
+        raise ValueError("Invalid T3 thread list")
     return [_summary(item, project_name) for item in data[:limit] if isinstance(item, dict)]
 
 
@@ -172,26 +176,36 @@ class T3CodeCLIAdapter:
         finally:
             conn.close()
 
+    async def _fetch_snapshot(self) -> dict[str, Any]:
+        for attempt in range(2):
+            if not self._token or time.monotonic() >= self._expires:
+                meta = await asyncio.to_thread(self._local_get, "/.well-known/t3/environment")
+                self._environment_id = meta["environmentId"]
+                if meta["orchestrationProtocolVersion"] != 2:
+                    raise ValueError("Unsupported T3 protocol")
+                rc, token, _ = await self._run_cli(
+                    "auth", "session", "issue", "--scope", "orchestration:read",
+                    "--ttl", "1h", "--label", "T3 Companion", "--token-only",
+                )
+                if rc or not token:
+                    raise OSError("T3 read-only session unavailable")
+                GLOBAL_REDACTOR.register(token)
+                self._token = token
+                self._expires = time.monotonic() + 3540
+            try:
+                return await asyncio.to_thread(self._local_get, "/api/orchestration/shell", self._token)
+            except PermissionError:
+                self._token = ""
+                if attempt:
+                    raise
+        raise PermissionError("T3 session unavailable")
+
     async def _snapshot(self) -> list[T3ThreadSummary] | None:
         if not self._config.auto_discover_projects:
             return None
         async with self._snapshot_lock:
             try:
-                if not self._token or time.monotonic() >= self._expires:
-                    meta = await asyncio.to_thread(self._local_get, "/.well-known/t3/environment")
-                    self._environment_id = meta["environmentId"]
-                    if meta["orchestrationProtocolVersion"] != 2:
-                        raise ValueError("Unsupported T3 protocol")
-                    rc, token, _ = await self._run_cli(
-                        "auth", "session", "issue", "--scope", "orchestration:read",
-                        "--ttl", "1h", "--label", "T3 Companion", "--token-only",
-                    )
-                    if rc or not token:
-                        raise OSError("T3 read-only session unavailable")
-                    GLOBAL_REDACTOR.register(token)
-                    self._token = token
-                    self._expires = time.monotonic() + 3540
-                data = await asyncio.to_thread(self._local_get, "/api/orchestration/shell", self._token)
+                data = await self._fetch_snapshot()
                 projects, threads = parse_t3_snapshot(data, self._environment_id, self._config.projects)
             except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as exc:
                 if isinstance(exc, PermissionError):
@@ -279,12 +293,12 @@ class T3CodeCLIAdapter:
         rc, out, err = await self._run_cli("thread", "list", "--project", project.path, "--json")
         if rc != 0:
             logger.warning("t3 thread list failed for project '%s': %s", project.name, err)
-            return []
+            raise ConnectionError("T3 thread list unavailable")
         try:
             return parse_t3_threads_json(out, project.name, limit=limit)
         except json.JSONDecodeError as exc:
             logger.warning("Failed to parse t3 thread list JSON for '%s': %s", project.name, exc)
-            return []
+            raise ValueError("Invalid T3 thread list") from exc
 
     async def list_all_threads(self, *, limit_per_project: int | None = 10) -> list[T3ThreadSummary]:
         threads = await self._snapshot()
@@ -298,8 +312,18 @@ class T3CodeCLIAdapter:
                     selected.append(t)
                     counts[t.project_id] = counts.get(t.project_id, 0) + 1
             return selected
-        merged = []
-        for p in self._config.projects:
-            merged.extend(await self.list_threads(p, limit=limit_per_project))
+        if self._config.auto_discover_projects and not self._config.projects:
+            raise ConnectionError("T3 discovery unavailable; no CLI fallback configured")
+        merged: list[T3ThreadSummary] = []
+        failed = 0
+        for project in self._config.projects:
+            try:
+                merged.extend(await self.list_threads(project, limit=limit_per_project))
+            except (OSError, ValueError):
+                failed += 1
+        if failed and failed == len(self._config.projects):
+            raise ConnectionError("All configured T3 projects unavailable")
         merged.sort(key=lambda t: t.updated_at, reverse=True)
+        if failed or self._config.auto_discover_projects:
+            return PartialThreadList(merged)
         return merged

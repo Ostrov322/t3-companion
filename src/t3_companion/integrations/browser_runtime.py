@@ -140,10 +140,12 @@ def has_active_vnc_connections(ports: list[int], proc_net_tcp: str = "/proc/net/
     if not ports:
         return False
     target_hex = {f"{port:04X}" for port in ports}
-    try:
-        lines = Path(proc_net_tcp).read_text(encoding="utf-8").splitlines()[1:]
-    except OSError:
-        return False
+    lines = []
+    for path in (proc_net_tcp, proc_net_tcp + "6"):
+        try:
+            lines.extend(Path(path).read_text(encoding="utf-8").splitlines()[1:])
+        except OSError:
+            continue
     for line in lines:
         cols = line.split()
         if len(cols) < 4:
@@ -235,7 +237,7 @@ class ManagedFirefoxRuntime:
 
         args = [
             self._config.binary,
-            "--no-remote",
+            "--new-instance",
             "--profile",
             str(profile_dir),
             "--new-window",
@@ -259,7 +261,7 @@ class ManagedFirefoxRuntime:
             warning_sent=False,
             extended_until=None,
         )
-        logger.info("Launched managed browser PID=%s url=%s", self._proc.pid, target_url)
+        logger.info("Launched managed browser PID=%s", self._proc.pid)
         return self._state
 
     async def _open_url_in_running(self, profile_dir: Path, url: str) -> None:
@@ -280,8 +282,13 @@ class ManagedFirefoxRuntime:
         )
         try:
             await asyncio.wait_for(proc.wait(), timeout=5.0)
-        except TimeoutError:
-            pass
+        except (TimeoutError, asyncio.CancelledError):
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
+            raise
+        if proc.returncode:
+            raise RuntimeError("Firefox rejected the new tab")
 
     async def stop(self) -> bool:
         if not self._refresh_process_alive() or self._proc is None:

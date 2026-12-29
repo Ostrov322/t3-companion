@@ -28,6 +28,7 @@ def _load_or_default_config(path: str | None, *, require_secrets: bool, dry_run:
         cfg = CompanionConfig()
         cfg.telegram.allowed_user_ids = [123456789]
     if dry_run:
+        cfg.app.data_dir = ":memory:"
         cfg.app.dry_run = True
         cfg.telegram.transport = "dry_run"
         if not cfg.telegram.allowed_user_ids:
@@ -269,13 +270,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.subcommand == "backup":
             cfg = _load_or_default_config(args.config, require_secrets=False, dry_run=False)
-            from t3_companion.core.storage import SQLiteStorage
+            from t3_companion.core.storage import backup_database
 
-            store = SQLiteStorage(cfg.app.db_path)
-            try:
-                dst = store.backup_to(args.output)
-            finally:
-                store.close()
+            dst = backup_database(cfg.app.db_path, args.output)
             print(f"SQLite backup written to: {dst}")
             return 0
 

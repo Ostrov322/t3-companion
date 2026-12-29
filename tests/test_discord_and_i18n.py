@@ -126,7 +126,7 @@ class DiscordAndI18nTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(slash), 2)
         self.assertNotIn("options", slash[0])
-        self.assertEqual(slash[1]["options"][0]["name"], "args")
+        self.assertEqual(slash[1]["options"][0]["name"], "action")
 
         # Discord bot token pattern redacted automatically (assembled dynamically so secret scanners ignore test fixture)
         fake_discord_token = ".".join(["M" + "T" * 23, "A" * 6, "0" * 30])

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
+from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -35,7 +37,14 @@ _X_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,15}$")
 
 def _validate_feed_url(raw: str) -> str | None:
     url = raw.strip()
-    parsed = urlparse(url)
+    if url != raw or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        return None
+    try:
+        parsed = urlparse(url)
+        if not parsed.hostname or parsed.port == 0:
+            return None
+    except ValueError:
+        return None
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return None
     if parsed.username or parsed.password:
@@ -113,6 +122,8 @@ class NewsSkill(BaseSkill):
                 hhmm=cfg.daily_digest_time,
                 timezone=tz_name,
             )
+        else:
+            runtime.scheduler.cancel_job("sys:news_daily_digest")
 
     def _user_tz(self) -> ZoneInfo:
         assert self.runtime is not None
@@ -514,6 +525,10 @@ class NewsSkill(BaseSkill):
                 )
             )
 
+        if incremental:
+            pending = self.runtime.storage.get_setting("news_pending")
+            if pending:
+                return self._render_digest([NewsItem(**row) for row in json.loads(pending)], None)
         items: list[NewsItem] = []
         x_used_today: int | None = None
         rss_feeds = self.effective_rss_feeds()
@@ -551,15 +566,14 @@ class NewsSkill(BaseSkill):
             items = [i for i in items if not self.runtime.storage.is_news_item_seen(i.item_id)]
 
         selected = items[: cfg.max_items_per_digest]
-        if incremental:
-            for item in selected:
-                self.runtime.storage.record_news_item(
-                    item_id=item.item_id,
-                    source=item.source,
-                    title=item.title,
-                    url=item.url,
-                )
+        if incremental and selected:
+            # Keep the batch across a failed delivery; X has already advanced its cursor.
+            self.runtime.storage.set_setting("news_pending", json.dumps([asdict(i) for i in selected]))
+        return self._render_digest(selected, x_used_today)
 
+    def _render_digest(self, selected: list[NewsItem], x_used_today: int | None) -> OutgoingMessage:
+        assert self.runtime
+        cfg = self.runtime.config.news
         if not selected:
             return OutgoingMessage(
                 text=self.t(
@@ -579,7 +593,7 @@ class NewsSkill(BaseSkill):
             icon = "𝕏" if item.kind == "x" else "🌐"
             when = datetime.fromtimestamp(item.published_at, tz=tz).strftime("%d.%m %H:%M")
             lines.append(f"{idx}. {icon} [{when}] {item.source}: {item.title}")
-            if len(buttons) < 5:
+            if len(buttons) < 5 and len(item.url) <= 512 and _validate_feed_url(item.url):
                 buttons.append([InlineButton(f"🔗 {idx}. {item.source[:22]}", url=item.url)])
 
         if cfg.x_api_enabled:
@@ -601,14 +615,20 @@ class NewsSkill(BaseSkill):
 
     async def _run_daily_digest(self, payload: dict[str, Any]) -> None:
         assert self.runtime is not None
-        if not self.runtime.config.news.enabled:
+        cfg = self.runtime.config.news
+        alerts = self.runtime.notifications
+        if (not cfg.enabled or not cfg.daily_digest_enabled
+                or not alerts.is_notifications_enabled() or alerts.is_quiet_hours()):
             return
         msg = await self.build_news_digest(mode="all", incremental=True)
-        if msg.text.startswith("📭"):
+        pending = self.runtime.storage.get_setting("news_pending")
+        if not pending:
             return
-        await self.runtime.notifications.notify(
-            msg.text, priority=Priority.NORMAL, buttons=msg.buttons
-        )
+        if await alerts.notify(msg.text, category="news", priority=Priority.NORMAL, buttons=msg.buttons):
+            for item in json.loads(pending):
+                self.runtime.storage.record_news_item(item_id=item["item_id"], source=item["source"],
+                                                      title=item["title"], url=item["url"])
+            self.runtime.storage.set_setting("news_pending", "")
 
     async def health_check(self) -> HealthStatus:
         assert self.runtime is not None

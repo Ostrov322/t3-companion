@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import random
+from collections.abc import Callable
 from typing import Any
 
 from t3_companion.core.types import (
@@ -16,6 +17,7 @@ from t3_companion.core.types import (
 )
 from t3_companion.transport.base import UpdateHandler
 from t3_companion.transport.discord_api import DiscordAPIClient
+from t3_companion.transport.discord_commands import autocomplete_choices, command_text
 from t3_companion.transport.discord_ws import AsyncWebSocketClient, WebSocketClosed
 
 logger = logging.getLogger(__name__)
@@ -49,17 +51,9 @@ def parse_discord_event(event_type: str, data: dict[str, Any]) -> IncomingUpdate
         username = str(user.get("username") or user.get("global_name") or "")
 
         if itype == 2:  # APPLICATION_COMMAND (Slash Command)
-            cmd_data = data.get("data") or {}
-            cmd_name = str(cmd_data.get("name") or "").strip().lower()
-            if not cmd_name:
+            text = command_text(data.get("data") or {})
+            if not text:
                 return None
-            options = cmd_data.get("options") or []
-            arg_parts = [
-                str(opt.get("value", "")).strip()
-                for opt in options
-                if isinstance(opt, dict) and str(opt.get("value", "")).strip()
-            ]
-            text = f"/{cmd_name}" + (f" {' '.join(arg_parts)}" if arg_parts else "")
             return IncomingUpdate(
                 update_id=update_id,
                 channel="discord",
@@ -144,6 +138,7 @@ class DiscordGatewayTransport:
         enable_message_content_intent: bool = False,
         max_concurrent_updates: int = 4,
     ) -> None:
+        self.authorize: Callable[[int, int | None], bool] | None = None
         self._client = client
         self._token = bot_token
         self._gateway_url = gateway_url
@@ -189,36 +184,65 @@ class DiscordGatewayTransport:
                 pass
             self._task = None
 
-    async def _heartbeat_loop(self, ws: AsyncWebSocketClient, interval_s: float) -> None:
+    async def _heartbeat_loop(self, ws: AsyncWebSocketClient, interval_s: float,
+                              ack: asyncio.Event) -> None:
         await asyncio.sleep(interval_s * random.uniform(0.1, 0.9))
         while not self._stopping:
-            await ws.send_text(json.dumps({"op": 1, "d": self._seq}))
+            if not ack.is_set():
+                raise ConnectionError("Discord heartbeat not acknowledged")
+            ack.clear()
+            await asyncio.wait_for(ws.send_text(json.dumps({"op": 1, "d": self._seq})), interval_s)
             await asyncio.sleep(interval_s)
 
+    async def _receive(self, ws: AsyncWebSocketClient, heartbeat: asyncio.Task[None]) -> str:
+        reader = asyncio.create_task(ws.recv_text())
+        try:
+            await asyncio.wait([reader, heartbeat], return_when=asyncio.FIRST_COMPLETED)
+            if heartbeat.done():
+                heartbeat.result()
+                raise ConnectionError("Discord heartbeat stopped")
+            return reader.result()
+        finally:
+            if not reader.done():
+                reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+
     async def _dispatch_update(self, on_update: UpdateHandler, update: IncomingUpdate) -> None:
-        async with self._sem:
-            try:
-                if update.message and update.message.interaction_id and update.message.interaction_token:
-                    await self._client.defer_interaction(
-                        update.message.interaction_id,
-                        update.message.interaction_token,
-                        is_component=False,
-                    )
-                    self._client.set_active_interaction(
-                        update.message.chat_id, update.message.interaction_token
-                    )
-                elif update.callback and update.callback.interaction_token:
-                    await self._client.defer_interaction(
-                        update.callback.callback_id,
-                        update.callback.interaction_token,
-                        is_component=True,
-                    )
+        item = update.message or update.callback
+        if not item or (self.authorize and not self.authorize(item.user_id, item.guild_id)):
+            return
+        try:
+            if item.interaction_token:
+                # Acknowledge before waiting for a slow handler; Discord allows three seconds.
+                private = item.guild_id is not None
+                await self._client.defer_interaction(
+                    str(update.update_id), item.interaction_token, private=private
+                )
+                self._client.set_active_interaction(
+                    item.chat_id, item.interaction_token, private=private
+                )
+            elif item.guild_id is not None:
+                return
+            async with self._sem:
                 await on_update(update)
-            except Exception as exc:
-                logger.exception("Discord update handling failed: %s", exc)
-            finally:
-                if update.message:
-                    self._client.clear_active_interaction(update.message.chat_id)
+        except Exception as exc:
+            logger.exception("Discord update handling failed: %s", exc)
+        finally:
+            await self._client.finish_interaction()
+
+    async def _autocomplete(self, event: dict[str, Any]) -> None:
+        try:
+            user = (event.get("member") or {}).get("user") or event.get("user") or {}
+            guild = int(event["guild_id"]) if event.get("guild_id") else None
+            if self.authorize and not self.authorize(int(user["id"]), guild):
+                return
+            choices = await asyncio.to_thread(autocomplete_choices, event["data"])
+            await self._client.request(
+                "POST", f"/interactions/{event['id']}/{event['token']}/callback",
+                {"type": 8, "data": {"choices": choices}},
+            )
+        except Exception as exc:
+            logger.warning("Discord autocomplete failed (%s)", type(exc).__name__)
 
     async def _gateway_loop(self, on_update: UpdateHandler) -> None:
         backoff = 1.0
@@ -228,9 +252,11 @@ class DiscordGatewayTransport:
                 hb_task: asyncio.Task[None] | None = None
                 url = self._resume_url or self._gateway_url
                 try:
+                    if self._resume_url:
+                        # Only use a resume endpoint once until READY/RESUMED confirms it.
+                        self._resume_url = None
                     ws = await AsyncWebSocketClient.connect(url)
                     self._ws = ws
-                    backoff = 1.0
 
                     # Expect OP 10 HELLO
                     hello_raw = await asyncio.wait_for(ws.recv_text(), timeout=15.0)
@@ -238,7 +264,9 @@ class DiscordGatewayTransport:
                     if hello.get("op") != 10:
                         raise ConnectionError(f"Expected Discord HELLO op=10, got {hello.get('op')}")
                     hb_interval_s = float((hello.get("d") or {}).get("heartbeat_interval", 41250)) / 1000.0
-                    hb_task = asyncio.create_task(self._heartbeat_loop(ws, hb_interval_s))
+                    ack = asyncio.Event()
+                    ack.set()
+                    hb_task = asyncio.create_task(self._heartbeat_loop(ws, hb_interval_s, ack))
 
                     if self._session_id and self._seq is not None:
                         await ws.send_text(
@@ -272,7 +300,7 @@ class DiscordGatewayTransport:
                         )
 
                     while not self._stopping:
-                        raw_msg = await ws.recv_text()
+                        raw_msg = await self._receive(ws, hb_task)
                         frame = json.loads(raw_msg)
                         op = frame.get("op")
                         if frame.get("s") is not None:
@@ -281,18 +309,31 @@ class DiscordGatewayTransport:
                         if op == 0:  # DISPATCH
                             etype = str(frame.get("t") or "")
                             edata = frame.get("d") or {}
+                            if etype in {"READY", "RESUMED"}:
+                                backoff = 1.0
+                            if etype == "RESUMED" and url != self._gateway_url:
+                                self._resume_url = url
                             if etype == "READY":
                                 self._session_id = str(edata.get("session_id") or "")
+                                app_id = (edata.get("application") or {}).get("id")
+                                if app_id:
+                                    self._client.application_id = str(app_id)
                                 rurl = str(edata.get("resume_gateway_url") or "")
                                 if rurl:
                                     self._resume_url = f"{rurl.rstrip('/')}/?v=10&encoding=json"
                                 logger.info("Discord Gateway READY (session established)")
                             elif etype in {"INTERACTION_CREATE", "MESSAGE_CREATE"}:
-                                parsed = parse_discord_event(etype, edata)
-                                if parsed is not None:
+                                if etype == "INTERACTION_CREATE" and edata.get("type") == 4:
+                                    task = asyncio.create_task(self._autocomplete(edata))
+                                else:
+                                    parsed = parse_discord_event(etype, edata)
+                                    if parsed is None:
+                                        continue
                                     task = asyncio.create_task(self._dispatch_update(on_update, parsed))
-                                    inflight.add(task)
-                                    task.add_done_callback(inflight.discard)
+                                inflight.add(task)
+                                task.add_done_callback(inflight.discard)
+                        elif op == 11:
+                            ack.set()
                         elif op == 1:  # Immediate heartbeat request
                             await ws.send_text(json.dumps({"op": 1, "d": self._seq}))
                         elif op == 7:  # RECONNECT
@@ -309,6 +350,8 @@ class DiscordGatewayTransport:
                 except asyncio.CancelledError:
                     break
                 except (WebSocketClosed, OSError, ConnectionError, TimeoutError) as exc:
+                    if (isinstance(exc, WebSocketClosed) and exc.code in {4007, 4009}) or backoff >= 4:
+                        self._resume_url = self._session_id = self._seq = None
                     logger.warning("Discord Gateway disconnected (%s); reconnecting in %.1fs", exc, backoff)
                     await asyncio.sleep(backoff + random.uniform(0.0, 0.5))
                     backoff = min(60.0, backoff * 2)
@@ -319,12 +362,9 @@ class DiscordGatewayTransport:
                 finally:
                     if hb_task is not None:
                         hb_task.cancel()
-                        try:
-                            await hb_task
-                        except asyncio.CancelledError:
-                            pass
+                        await asyncio.gather(hb_task, return_exceptions=True)
                     if self._ws is not None:
-                        await self._ws.close()
+                        await self._ws.close(4000, "reconnect")
                         self._ws = None
         finally:
             if inflight:

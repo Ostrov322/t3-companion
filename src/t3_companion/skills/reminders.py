@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from t3_companion.core.skill import BaseSkill, CallbackRequest, CommandRequest, SkillRuntime
+from t3_companion.core.skill import BaseSkill, CallbackRequest, CommandRequest, SkillRuntime, request_channel
 from t3_companion.core.types import (
     CommandSpec,
     InlineButton,
@@ -20,10 +20,10 @@ from t3_companion.core.types import (
 )
 
 _RELATIVE_RE = re.compile(
-    r"^(?:in\s+)?(\d+)\s*(s|sec|m|min|h|hr|d|day|с|сек|м|мин|ч|д)\b(.*)$", re.IGNORECASE
+    r"^(?:in\s+)?(\d+)\s*(s|sec|m|min|h|hr|d|day|с|сек|м|мин|ч|д)\b(.*)$", re.IGNORECASE | re.DOTALL
 )
-_TOMORROW_RE = re.compile(r"^(?:tomorrow|завтра)(?:\s+(\d{1,2}):(\d{2}))?\s+(.+)$", re.IGNORECASE)
-_ISO_DT_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+(\d{1,2}):(\d{2})\s+(.+)$")
+_TOMORROW_RE = re.compile(r"^(?:tomorrow|завтра)(?:\s+(\d{1,2}):(\d{2}))?\s+(.+)$", re.IGNORECASE | re.DOTALL)
+_ISO_DT_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s+(\d{1,2}):(\d{2})\s+(.+)$", re.DOTALL)
 
 
 def parse_reminder_spec(
@@ -142,15 +142,18 @@ class RemindersSkill(BaseSkill):
         if req.command == "remind":
             return self._create_reminder(req.args_text, chat_id=req.chat_id, user_id=req.user_id)
         if req.command == "tasks":
-            return self._list_tasks()
+            return self._list_tasks(req.user_id)
         return OutgoingMessage(text=self.t(en="Unknown reminders command.", ru="Неизвестная команда напоминаний."))
 
     async def handle_callback(self, req: CallbackRequest) -> OutgoingMessage | None:
         assert self.runtime is not None
+        if req.action == "page" and req.payload.isdigit():
+            return self._list_tasks(req.user_id, int(req.payload))
         if req.action == "cancel" and req.payload.isdigit():
             rem_id = int(req.payload)
             rem = self.runtime.storage.get_reminder(rem_id)
-            if rem is None or rem.status != "pending":
+            if (rem is None or rem.status != "pending" or rem.user_id != req.user_id
+                    or rem.channel != request_channel.get()):
                 return OutgoingMessage(
                     text=self.t(
                         en=f"Reminder #{rem_id} was already fired or cancelled.",
@@ -175,7 +178,7 @@ class RemindersSkill(BaseSkill):
             body = str(arguments.get("text", "")).strip()
             return self._create_reminder(f"{when} {body}", chat_id=chat_id, user_id=user_id)
         if tool_name == "list_tasks":
-            return self._list_tasks()
+            return self._list_tasks(user_id)
         raise NotImplementedError(tool_name)
 
     def _create_reminder(self, raw_spec: str, *, chat_id: int, user_id: int) -> OutgoingMessage:
@@ -206,13 +209,14 @@ class RemindersSkill(BaseSkill):
         due_at, text = parsed
         job_id = f"rem:{uuid.uuid4().hex[:10]}"
         reminder = self.runtime.storage.add_reminder(
-            job_id=job_id, chat_id=chat_id, user_id=user_id, text=text, due_at=due_at
+            job_id=job_id, chat_id=chat_id, user_id=user_id, text=text, due_at=due_at,
+            channel=request_channel.get(),
         )
         self.runtime.scheduler.schedule_once(
             job_id=job_id,
             handler="reminders.fire",
             run_at=due_at,
-            payload={"reminder_id": reminder.id, "chat_id": chat_id, "text": text},
+            payload={"reminder_id": reminder.id},
         )
         due_str = datetime.fromtimestamp(due_at, tz=tz).strftime("%Y-%m-%d %H:%M (%Z)")
         return OutgoingMessage(
@@ -230,10 +234,11 @@ class RemindersSkill(BaseSkill):
             ],
         )
 
-    def _list_tasks(self) -> OutgoingMessage:
+    def _list_tasks(self, user_id: int, page: int = 0) -> OutgoingMessage:
         assert self.runtime is not None
         tz = self._user_tz()
-        reminders = self.runtime.storage.list_reminders(status="pending")
+        reminders = [r for r in self.runtime.storage.list_reminders(status="pending")
+                     if r.channel == request_channel.get() and r.user_id == user_id]
         jobs = self.runtime.scheduler.list_jobs()
         bg_jobs = [j for j in jobs if not j.id.startswith("rem:")]
 
@@ -244,7 +249,8 @@ class RemindersSkill(BaseSkill):
 
         if reminders:
             lines.append(self.t(en="⏰ Reminders:", ru="⏰ Напоминания:"))
-            for r in reminders[:10]:
+            page = min(page, (len(reminders) - 1) // 10)
+            for r in reminders[page * 10 : page * 10 + 10]:
                 due_str = datetime.fromtimestamp(r.due_at, tz=tz).strftime("%Y-%m-%d %H:%M")
                 lines.append(f"• #{r.id} [{due_str}] {r.text}")
                 buttons.append(
@@ -257,6 +263,14 @@ class RemindersSkill(BaseSkill):
                 )
         else:
             lines.append(self.t(en="⏰ No active reminders.", ru="⏰ Активных напоминаний нет."))
+
+        if len(reminders) > 10:
+            nav = []
+            if page:
+                nav.append(InlineButton("◀", callback_data=f"reminders:page:{page - 1}"))
+            if (page + 1) * 10 < len(reminders):
+                nav.append(InlineButton("▶", callback_data=f"reminders:page:{page + 1}"))
+            buttons.append(nav)
 
         if bg_jobs:
             lines.append(self.t(en="\n🔁 Background schedules:", ru="\n🔁 Фоновые расписания:"))
@@ -281,12 +295,20 @@ class RemindersSkill(BaseSkill):
     async def _fire_reminder(self, payload: dict[str, Any]) -> None:
         assert self.runtime is not None
         rem_id = int(payload.get("reminder_id", 0))
-        chat_id = int(payload.get("chat_id", 0))
-        text = str(payload.get("text", ""))
-        await self.runtime.notifications.notify(
+        reminder = self.runtime.storage.get_reminder(rem_id)
+        if not reminder or reminder.status != "pending":
+            return
+        resume_at = self.runtime.notifications.quiet_until()
+        if resume_at and self.runtime.notifications.is_notifications_enabled():
+            self.runtime.scheduler.schedule_once(job_id=reminder.job_id, handler="reminders.fire",
+                                                 run_at=resume_at, payload={"reminder_id": rem_id})
+            return
+        text = reminder.text
+        sent = await self.runtime.notifications.notify(
             self.t(en=f"⏰ Reminder:\n{text}", ru=f"⏰ Напоминание:\n{text}"),
             priority=Priority.HIGH,
-            chat_id=chat_id if chat_id else None,
+            category="reminder",
+            channel=reminder.channel,
+            chat_id=reminder.user_id,
         )
-        if rem_id:
-            self.runtime.storage.update_reminder_status(rem_id, "fired")
+        self.runtime.storage.update_reminder_status(rem_id, "fired" if sent else "suppressed")

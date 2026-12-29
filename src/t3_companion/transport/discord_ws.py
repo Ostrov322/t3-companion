@@ -188,17 +188,18 @@ class AsyncWebSocketClient:
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         if self._closed:
+            self._writer.close()
             return
         self._closed = True
         try:
             payload = struct.pack("!H", code) + reason.encode("utf-8")[:100]
             async with self._write_lock:
                 self._writer.write(encode_client_frame(OP_CLOSE, payload))
-                await self._writer.drain()
+                await asyncio.wait_for(self._writer.drain(), 2)
         except Exception:
             pass
         try:
             self._writer.close()
-            await self._writer.wait_closed()
+            await asyncio.wait_for(self._writer.wait_closed(), 2)
         except Exception:
             pass

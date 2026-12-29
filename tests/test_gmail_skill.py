@@ -104,6 +104,10 @@ class GmailSkillTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Последние 10 писем", expected.text)
             self.assertIn("Subject 11", expected.text)
             self.assertNotIn("Subject 0", expected.text)
+            skill._cache.clear()
+            await engine.transport.inject_callback("gmail:detail:m11", user_id=1001, chat_id=1001)
+            self.assertIn("Subject 11", engine.bot_client.sent[-1].message.text)
+            self.assertFalse(engine.storage.is_gmail_message_seen("m11"))
             before = len(engine.bot_client.sent)
             with self.assertLogs("t3_companion.skills.gmail_skill", level="INFO") as logs:
                 for _ in range(2):

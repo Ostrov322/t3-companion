@@ -42,13 +42,18 @@ def _validate_hhmm(value: str, field_name: str) -> None:
         raise ConfigError(f"{field_name} out of range: {value!r}")
 
 
-def _validate_no_url_credentials(url: str, field_name: str) -> None:
-    if not url:
+def _validate_no_url_credentials(url: str, field_name: str, *, gateway: bool = False) -> None:
+    if not url and not gateway:
         return
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ConfigError(f"{field_name} must be a valid http(s) URL, got: {url!r}")
-    if parsed.username or parsed.password:
+    try:
+        parsed = urlparse(url)
+        valid = (parsed.hostname and parsed.scheme in ({"wss"} if gateway else {"https", "http"})
+                 and parsed.port != 0 and not any(ch.isspace() for ch in url))
+    except (TypeError, ValueError):
+        valid = False
+    if not valid:
+        raise ConfigError(f"Invalid URL for {field_name}")
+    if parsed.username is not None or parsed.password is not None:
         raise ConfigError(f"{field_name} must not embed credentials in URL")
     lowered_query = parsed.query.lower()
     for forbidden in ("password=", "passwd=", "token=", "secret=", "api_key="):
@@ -331,6 +336,7 @@ class DiscordConfig:
     allowed_guild_ids: list[int] = field(default_factory=list)
     guild_id_for_slash_sync: int = 0
     notify_channel_id: int = 0
+    notification_channels: dict[str, int] = field(default_factory=dict)
     api_base_url: str = "https://discord.com/api/v10"
     gateway_url: str = "wss://gateway.discord.gg/?v=10&encoding=json"
     request_timeout_seconds: int = 25
@@ -416,6 +422,16 @@ class CompanionConfig:
                         "or telegram.bot_token_file)"
                     )
 
+        _validate_no_url_credentials(self.discord.gateway_url, "discord.gateway_url", gateway=True)
+        _validate_no_url_credentials(self.ai.openai_compatible.base_url, "ai.openai_compatible.base_url")
+        _validate_no_url_credentials(self.ai.gemini.base_url, "ai.gemini.base_url")
+        routes = self.discord.notification_channels
+        if not isinstance(routes, dict) or any(
+            name not in {"monitor", "t3", "pr", "news", "browser", "general"}
+            or type(cid) is not int or not 0 <= cid < 2**63
+            for name, cid in routes.items()
+        ):
+            raise ConfigError("Invalid discord.notification_channels category or channel ID")
         if self.discord.enabled:
             if not self.app.dry_run:
                 if not self.discord.allowed_user_ids:

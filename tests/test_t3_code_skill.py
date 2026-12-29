@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock
 from t3_companion.config import CompanionConfig, ConfigError, T3CodeConfig, T3ProjectEntry
 from t3_companion.core.engine import build_engine_from_config
 from t3_companion.integrations.t3_code import (
+    PartialThreadList,
     T3CodeCLIAdapter,
     T3ServiceInfo,
     T3ThreadSummary,
@@ -86,7 +87,7 @@ class T3CodeSkillTests(unittest.IsolatedAsyncioTestCase):
         adapter._run_cli = AsyncMock(return_value=(0, "fake-read-session", ""))
         adapter._local_get = Mock(side_effect=[
             {"environmentId": "env", "orchestrationProtocolVersion": 2}, snapshot, snapshot,
-            PermissionError(),
+            PermissionError(), OSError(),
         ])
         self.assertEqual(await adapter.list_projects(), cfg.projects)
         snapshot["projects"].append({"id": "b", "workspaceRoot": "/other/b", "title": "New"})
@@ -107,6 +108,26 @@ class T3CodeSkillTests(unittest.IsolatedAsyncioTestCase):
         cfg.auto_discover_projects = False
         adapter._run_cli.return_value = (0, '[{"threadId":"cli"}]', "")
         self.assertEqual((await adapter.list_all_threads())[0].thread_id, "cli")
+
+    async def test_partial_cli_snapshot(self):
+        cfg = T3CodeConfig(projects=[T3ProjectEntry("one", "/tmp/a"), T3ProjectEntry("two", "/tmp/b")])
+        adapter = T3CodeCLIAdapter(cfg)
+        adapter._snapshot = AsyncMock(return_value=None)
+        adapter._run_cli = AsyncMock(side_effect=[(1, "", "offline"), (0, '[{"threadId":"ok"}]', "")])
+        threads = await adapter.list_all_threads(limit_per_project=None)
+        self.assertIsInstance(threads, PartialThreadList)
+        self.assertEqual([t.thread_id for t in threads], ["ok"])
+
+    async def test_retry_expired_session_then_reject_missing_discovery(self):
+        adapter = T3CodeCLIAdapter(T3CodeConfig())
+        meta = {"environmentId": "env", "orchestrationProtocolVersion": 2}
+        adapter._run_cli = AsyncMock(return_value=(0, "test-session", ""))
+        adapter._local_get = Mock(side_effect=[meta, PermissionError(), meta,
+                                              {"projects": [], "threads": []}, OSError()])
+        self.assertEqual(await adapter.list_all_threads(), [])
+        self.assertEqual(adapter._run_cli.await_count, 2)
+        with self.assertRaises(ConnectionError):
+            await adapter.list_all_threads()
 
     async def test_first_turn_between_polls_and_allowlist(self) -> None:
         old = parse_t3_threads_json(json.dumps([{
@@ -130,6 +151,10 @@ class T3CodeSkillTests(unittest.IsolatedAsyncioTestCase):
             adapter.threads = [replace(old, updated_at=now), fresh]
             self.assertEqual(await skill.poll_status_transitions(), [fresh])
             self.assertEqual(await skill.poll_status_transitions(), [])
+            waiting = replace(old, thread_id="waiting", status="waiting", completed_at=old.updated_at,
+                              updated_at=datetime.now(UTC).isoformat())
+            adapter.threads = [waiting]
+            self.assertEqual(await skill.poll_status_transitions(), [waiting])
             cfg.t3_code.notification_projects = ["DEMO"]
             again = replace(fresh, run_id="r2")
             other = replace(fresh, project_name="other", thread_id="other",

@@ -79,7 +79,7 @@ You can run Discord **instead of** Telegram (`telegram.enabled = false`, `discor
 1. Open [Discord Developer Portal](https://discord.com/developers/applications) → **New Application** (e.g., `T3 Companion`).
 2. Under **Bot** → click **Reset Token**, copy the Bot Token, and save it to `secrets/discord_bot_token` (`chmod 600`) or `T3_COMPANION_DISCORD_TOKEN` in `secrets.env`.
 3. Enable **Developer Mode** in Discord (*Settings → Advanced*), then right-click your profile → **Copy User ID**.
-4. Invite the bot to a private personal server via **OAuth2 → URL Generator** with scopes `bot` + `applications.commands` (permissions: `Send Messages`, `Read Message History`).
+4. Invite the bot to a private personal server via **OAuth2 → URL Generator** with scopes `bot` + `applications.commands` (permissions: `View Channel`, `Send Messages`, `Read Message History`, `Embed Links`, `Attach Files`).
 5. In `config.toml`:
    ```toml
    [discord]
@@ -91,6 +91,41 @@ You can run Discord **instead of** Telegram (`telegram.enabled = false`, `discor
    notify_channel_id = 0                          # 0 = DM, or set a private channel ID
    ```
 6. Restart `t3-companion` — all `/slash` commands and interactive buttons register automatically without requiring the privileged `MESSAGE_CONTENT` intent.
+
+### Discord privacy and routing
+
+- Use slash commands or buttons in an allowed guild. Replies (including follow-ups) are
+  ephemeral. Plain guild text is ignored, even with the message content intent. In DMs,
+  plain commands and natural language also work. Sensitive input belongs in DMs.
+- `/mail` has a numeric count, `/remind` has separate time and text fields, and `/pr`,
+  `/memory`, `/news` and `/settings` have action menus. `/settings` suggests values for
+  language, time zone and switches. Leave optional fields blank for the default action.
+- Each notification is sent once per destination, not once per combination of users.
+  The Gmail digest goes to every allowed user privately; reminders go only to their
+  creator on the originating service (including reminders created from guild commands).
+  Keep user lists restricted to trusted owners. Enable DMs from the bot: a blocked DM
+  never falls back to a public channel. Settings, memory and subscription lists are
+  still shared across trusted owners. Only the owner can list/cancel personal reminders.
+  Reminders due during quiet hours are delayed until the end of the quiet period.
+  `/settings tz` updates quiet hours and reschedules both daily digests immediately.
+- On Discord, other categories use `notify_channel_id` or DMs when zero. Override with
+  individual **private** channel IDs below. These IDs are explicit outbound destinations;
+  the inbound `allowed_guild_ids` list does not validate membership of those channels.
+  Messages in those channels are visible to all readers. `0` forces DMs for a category.
+
+```toml
+[discord.notification_channels]
+monitor = 111111111111111111
+t3 = 222222222222222222
+pr = 333333333333333333
+news = 444444444444444444
+browser = 0
+general = 0
+```
+
+Back up SQLite before upgrading. The first launch separates legacy Telegram update IDs
+from Discord snowflakes and assigns old reminders by owner ID range. Restore the backup
+if rolling back to a version without transport-aware storage.
 
 ---
 
@@ -153,6 +188,8 @@ sudo systemctl status t3-companion.service
 ```
 
 ### Backup
+The `backup` CLI uses SQLite's online backup API against a read-only source. It does not
+apply schema migrations. Use a new destination file before starting updated code.
 ```bash
 ./deploy/backup.sh /etc/t3-companion/config.toml /var/backups/t3-companion
 ```

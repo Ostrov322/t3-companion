@@ -11,6 +11,8 @@ import json
 import os
 import re
 import ssl
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -221,6 +223,7 @@ class OfficialGmailClient:
         self._config = config
         self._token_path = Path(config.token_file).expanduser()
         self._ssl_ctx = ssl.create_default_context()
+        self._token_lock = threading.Lock()
         self._access_token: str = ""
         self._expires_at: float = 0.0
 
@@ -263,8 +266,11 @@ class OfficialGmailClient:
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=20, context=self._ssl_ctx) as resp:
-            token_data = json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=20, context=self._ssl_ctx) as resp:
+                token_data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.URLError:
+            raise RuntimeError("Gmail OAuth request failed") from None
         token_data["expires_at"] = time.time() + float(token_data.get("expires_in", 3500)) - 60
         for key in ("access_token", "refresh_token"):
             if key in token_data:
@@ -274,14 +280,21 @@ class OfficialGmailClient:
 
     def _save_token_file(self, data: dict[str, Any]) -> None:
         self._token_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self._token_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd, tmp = tempfile.mkstemp(dir=self._token_path.parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(data, fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self._token_path)
         finally:
-            os.chmod(self._token_path, 0o600)
+            Path(tmp).unlink(missing_ok=True)
 
     def _ensure_access_token_sync(self) -> str:
+        with self._token_lock:
+            return self._refresh_if_needed()
+
+    def _refresh_if_needed(self) -> str:
         if self._access_token and time.time() < self._expires_at:
             return self._access_token
         if not self._token_path.is_file():
@@ -313,8 +326,11 @@ class OfficialGmailClient:
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=20, context=self._ssl_ctx) as resp:
-            refreshed = json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=20, context=self._ssl_ctx) as resp:
+                refreshed = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.URLError:
+            raise RuntimeError("Gmail OAuth request failed") from None
         self._access_token = str(refreshed["access_token"])
         GLOBAL_REDACTOR.register(self._access_token)
         self._expires_at = time.time() + float(refreshed.get("expires_in", 3500)) - 60
@@ -340,6 +356,8 @@ class OfficialGmailClient:
             raise RuntimeError(
                 GLOBAL_REDACTOR.redact(f"Gmail API HTTP {exc.code}: {exc.reason}")
             ) from None
+        except urllib.error.URLError:
+            raise RuntimeError("Network request failed") from None
 
     def _fetch_messages_sync(self, query: str, max_results: int) -> list[GmailMessage]:
         listing = self._api_get_sync(

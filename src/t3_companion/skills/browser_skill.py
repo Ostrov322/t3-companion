@@ -24,11 +24,18 @@ from t3_companion.integrations.browser_runtime import (
 
 def _validate_safe_url(raw: str) -> str | None:
     candidate = raw.strip()
-    if not candidate:
+    if not candidate or any(c.isspace() or ord(c) < 32 for c in candidate):
         return None
     if not candidate.startswith(("http://", "https://")):
+        if "://" in candidate:
+            return None
         candidate = f"https://{candidate}"
-    parsed = urlparse(candidate)
+    try:
+        parsed = urlparse(candidate)
+        if not parsed.hostname or parsed.port == 0:
+            return None
+    except ValueError:
+        return None
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return None
     if parsed.username or parsed.password:
@@ -102,6 +109,8 @@ class BrowserSkill(BaseSkill):
                 handler="browser.activity_check",
                 interval_seconds=cfg.activity_check_interval_seconds,
             )
+        else:
+            runtime.scheduler.cancel_job("sys:browser_activity")
 
     async def shutdown(self) -> None:
         if self._browser is not None and self._browser.get_state().running:
@@ -206,21 +215,17 @@ class BrowserSkill(BaseSkill):
         self, tool_name: str, arguments: dict[str, Any], *, chat_id: int, user_id: int
     ) -> OutgoingMessage:
         assert self.runtime is not None
-        if tool_name == "open_gemini":
-            return await self._launch_and_reply(
-                url=self.runtime.config.browser.gemini_url,
-                label=self.t(en="Gemini Web (manual mode)", ru="Gemini Web (ручной режим)"),
-            )
-        if tool_name == "open_browser":
-            raw_url = str(arguments.get("url", "")).strip()
-            url = _validate_safe_url(raw_url) if raw_url else None
-            return await self._launch_and_reply(
-                url=url, label=self.t(en="Managed browser", ru="Управляемый браузер")
-            )
-        raise NotImplementedError(tool_name)
+        command = {"open_gemini": "gemini", "open_browser": "browser"}.get(tool_name)
+        if not command:
+            raise NotImplementedError(tool_name)
+        return await self.handle_command(CommandRequest(
+            command, str(arguments.get("url", "")).strip(), [], chat_id, user_id, "", 0
+        ))
 
     async def handle_callback(self, req: CallbackRequest) -> OutgoingMessage | None:
         assert self.runtime is not None and self._browser is not None
+        if not self.runtime.config.browser.enabled:
+            return None
         if req.action == "extend":
             minutes = (
                 int(req.payload)
@@ -242,25 +247,22 @@ class BrowserSkill(BaseSkill):
                 )
             )
         if req.action == "stop_now":
-            stopped = await self._browser.stop()
-            return OutgoingMessage(
-                text=(
-                    self.t(en="✅ Managed browser stopped.", ru="✅ Управляемый браузер остановлен.")
-                    if stopped
-                    else self.t(en="⚪ Browser is already stopped.", ru="⚪ Браузер уже остановлен.")
-                )
-            )
+            self.runtime.permissions.check(user_id=req.user_id, action="cmd:stopbrowser",
+                                           level=PermissionLevel.CONFIRM)
+            return await self.handle_command(CommandRequest(
+                "stopbrowser", "", [], req.chat_id, req.user_id, "", req.message_id
+            ))
         return None
 
     async def _launch_and_reply(self, *, url: str | None, label: str) -> OutgoingMessage:
         assert self.runtime is not None and self._browser is not None
         try:
             state = await self._browser.launch(url=url)
-        except Exception as exc:
+        except Exception:
             return OutgoingMessage(
                 text=self.t(
-                    en=f"❌ Failed to launch browser: {exc}",
-                    ru=f"❌ Не удалось запустить браузер: {exc}",
+                    en="❌ Could not open the managed browser.",
+                    ru="❌ Не удалось открыть управляемый браузер.",
                 )
             )
 
@@ -287,16 +289,23 @@ class BrowserSkill(BaseSkill):
         )
         buttons = [
             [
-                InlineButton(self.t(en="🖥 Open noVNC", ru="🖥 Открыть noVNC"), url=cfg.novnc_url),
                 InlineButton(
                     self.t(en="⏱ +30 min", ru="⏱ +30 мин"), callback_data="browser:extend:30"
                 ),
             ]
         ]
+        if cfg.novnc_url:
+            buttons[0].insert(0, InlineButton(self.t(en="🖥 Open noVNC", ru="🖥 Открыть noVNC"),
+                                              url=cfg.novnc_url))
+        else:
+            text = text.split("\n\n")[0]
         return OutgoingMessage(text=text, buttons=buttons)
 
     async def _scheduled_activity_check(self, payload: dict[str, Any]) -> None:
-        await self.evaluate_inactivity()
+        assert self.runtime
+        cfg = self.runtime.config.browser
+        if cfg.enabled and cfg.activity_check_interval_seconds > 0:
+            await self.evaluate_inactivity()
 
     async def evaluate_inactivity(self) -> str:
         """Check real user activity; warn before auto-shutdown and gracefully stop on timeout."""
@@ -320,7 +329,7 @@ class BrowserSkill(BaseSkill):
                     en=f"⚪ Managed browser automatically stopped after {cfg.idle_timeout_minutes} min of inactivity (profile & cookies preserved).",
                     ru=f"⚪ Управляемый браузер автоматически завершён после {cfg.idle_timeout_minutes} мин бездействия (профиль и cookies сохранены).",
                 ),
-                priority=Priority.NORMAL,
+                category="browser", priority=Priority.NORMAL,
             )
             return "auto_stopped"
 
@@ -332,7 +341,7 @@ class BrowserSkill(BaseSkill):
                     en=f"⏳ Managed browser is inactive and will close in ~{remain_min} min.",
                     ru=f"⏳ Управляемый браузер неактивен и закроется примерно через {remain_min} мин.",
                 ),
-                priority=Priority.NORMAL,
+                category="browser", priority=Priority.NORMAL,
                 buttons=[
                     [
                         InlineButton(

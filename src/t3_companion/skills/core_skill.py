@@ -495,7 +495,7 @@ class CoreSkill(BaseSkill):
             tz_name = req.args[1]
             try:
                 ZoneInfo(tz_name)
-            except ZoneInfoNotFoundError:
+            except (ZoneInfoNotFoundError, ValueError):
                 return OutgoingMessage(
                     text=self.t(
                         en=f"❌ Unknown timezone: {tz_name}. Example: Europe/Berlin",
@@ -503,6 +503,7 @@ class CoreSkill(BaseSkill):
                     )
                 )
             self.runtime.storage.set_setting("timezone", tz_name)
+            self.runtime.scheduler.change_daily_timezone(tz_name)
             return OutgoingMessage(
                 text=self.t(
                     en=f"✅ Timezone updated: {tz_name}",

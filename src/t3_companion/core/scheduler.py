@@ -6,11 +6,13 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from t3_companion.core.storage import ScheduledJobRecord, SQLiteStorage
+from t3_companion.logging_setup import GLOBAL_REDACTOR
 
 JobHandler = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -132,6 +134,12 @@ class Scheduler:
         self._wakeup.set()
         return job
 
+    def change_daily_timezone(self, timezone: str) -> None:
+        for job in self.list_jobs():
+            if job.kind == "daily" and job.daily_hhmm and job.timezone != timezone:
+                self.schedule_daily(job_id=job.id, handler=job.handler, hhmm=job.daily_hhmm,
+                                    timezone=timezone, payload=job.payload, max_retries=job.max_retries)
+
     def cancel_job(self, job_id: str) -> bool:
         removed = self._storage.delete_job(job_id)
         if removed:
@@ -163,19 +171,22 @@ class Scheduler:
         jobs = self._storage.list_jobs(enabled_only=True)
         executed = 0
         for job in jobs:
-            if job.next_run_at > now:
+            if job.next_run_at > now or self._storage.get_job(job.id) != job:
                 continue
             handler = self._handlers.get(job.handler)
             if handler is None:
                 logger.warning("Scheduler job '%s' references unknown handler '%s'", job.id, job.handler)
+                self._storage.upsert_job(replace(job, enabled=False, last_error="Unknown handler"))
                 continue
             executed += 1
             try:
-                await handler(job.payload)
-                self._advance_after_success(job, now)
+                await handler(dict(job.payload))
+                if self._storage.get_job(job.id) == job:
+                    self._advance_after_success(job, now)
             except Exception as exc:
                 logger.error("Scheduled job '%s' failed: %s", job.id, exc)
-                self._reschedule_after_failure(job, str(exc), now)
+                if self._storage.get_job(job.id) == job:
+                    self._reschedule_after_failure(job, GLOBAL_REDACTOR.redact(str(exc)), now)
         return executed
 
     def _advance_after_success(self, job: ScheduledJobRecord, now: float) -> None:
@@ -244,22 +255,9 @@ class Scheduler:
 
         # Max retries exhausted: disable once-jobs, advance recurring jobs to next regular slot
         if job.kind == "once":
-            self._storage.upsert_job(
-                ScheduledJobRecord(
-                    id=job.id,
-                    kind=job.kind,
-                    handler=job.handler,
-                    payload=job.payload,
-                    next_run_at=job.next_run_at,
-                    interval_seconds=None,
-                    daily_hhmm=None,
-                    timezone=None,
-                    enabled=False,
-                    retry_count=retries,
-                    max_retries=job.max_retries,
-                    last_error=error[:300],
-                )
-            )
+            self._storage.upsert_job(replace(job, enabled=False, retry_count=retries, last_error=error[:300]))
+            if job.handler == "reminders.fire" and isinstance(job.payload.get("reminder_id"), int):
+                self._storage.update_reminder_status(job.payload["reminder_id"], "failed")
         else:
             self._advance_after_success(job, now)
 

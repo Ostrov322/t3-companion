@@ -56,10 +56,11 @@ class SchedulerAndAlertsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_quiet_hours_and_hysteresis_with_recovery(self) -> None:
         store = SQLiteStorage(":memory:")
-        delivered: list[tuple[int, str]] = []
+        delivered: list[tuple[str, str]] = []
 
-        async def _deliver(chat_id: int, msg: OutgoingMessage) -> None:
-            delivered.append((chat_id, msg.text))
+        async def _deliver(category: str, channel: str, chat_id: int | None, msg: OutgoingMessage) -> bool:
+            delivered.append((category, msg.text))
+            return True
 
         cfg = NotificationsConfig(
             quiet_hours_enabled=True,
@@ -70,7 +71,7 @@ class SchedulerAndAlertsTests(unittest.IsolatedAsyncioTestCase):
         )
         tz = ZoneInfo("Europe/Berlin")
         nm = NotificationManager(
-            config=cfg, timezone=tz, storage=store, deliver=_deliver, default_chat_ids=[42]
+            config=cfg, timezone=tz, storage=store, deliver=_deliver
         )
 
         # Inside overnight quiet hours (02:00): NORMAL suppressed, CRITICAL delivered
@@ -130,7 +131,7 @@ class SchedulerAndAlertsTests(unittest.IsolatedAsyncioTestCase):
             now_ts=base_ts + 240,
         )
         self.assertEqual([r1, r2, r3, r4, r5], ["idle", "idle", "alerted", "idle", "recovered"])
-        self.assertEqual(delivered[-2][1], "LOW RAM")
+        self.assertEqual(delivered[-2], ("monitor", "LOW RAM"))
         self.assertEqual(delivered[-1][1], "RAM OK")
         store.close()
 

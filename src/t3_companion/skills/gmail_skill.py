@@ -265,7 +265,13 @@ class GmailSkill(BaseSkill):
                             f"Получено: {when_str} ({tz.key})\n\n"
                             f"{scrub_sensitive_text(str(stored['snippet']))}"
                         ),
-                    )
+                    ),
+                    buttons=[[
+                        InlineButton(self.t(en="⭐ Mark priority", ru="⭐ В важные"),
+                                     callback_data=f"gmail:priority:{msg_id}"),
+                        InlineButton(self.t(en="🔇 Ignore sender", ru="🔇 Игнорировать"),
+                                     callback_data=f"gmail:ignore:{msg_id}"),
+                    ]],
                 )
             return OutgoingMessage(
                 text=self.t(
@@ -302,6 +308,19 @@ class GmailSkill(BaseSkill):
                 )
             )
         return None
+
+    def _remember(self, m: GmailMessage, category: str, *, seen: bool = False) -> None:
+        assert self.runtime
+        self._cache.pop(m.message_id, None)
+        self._cache[m.message_id] = m
+        if len(self._cache) > 150:
+            self._cache.pop(next(iter(self._cache)))
+        self.runtime.storage.record_gmail_message(
+            message_id=m.message_id, thread_id=m.thread_id, sender=m.sender_email,
+            subject=scrub_sensitive_text(m.subject), category=category, received_at=m.received_at,
+            snippet=scrub_sensitive_text(m.snippet), digest_seen=seen,
+            notified=seen and category in {"important", "interesting"},
+        )
 
     async def list_latest(self, *, limit: int = 10) -> OutgoingMessage:
         """Show the latest N messages regardless of read state or previous syncs."""
@@ -351,7 +370,7 @@ class GmailSkill(BaseSkill):
                 spam_keywords=spam_kw,
             )
             cat_icon = {"important": "🔴", "interesting": "🟡", "filtered": "⚪"}.get(cat, "⚪")
-            self._cache[m.message_id] = m
+            self._remember(m, cat)
             when_str = self._format_received_at(m.received_at, tz)
             read_str = self._read_badge(m)
             summary = await self._summarize_one(m)
@@ -470,18 +489,7 @@ class GmailSkill(BaseSkill):
                 ignored_senders=ignored_set,
                 spam_keywords=spam_kw,
             )
-            self._cache[m.message_id] = m
-            if record_seen:
-                self.runtime.storage.record_gmail_message(
-                    message_id=m.message_id,
-                    thread_id=m.thread_id,
-                    sender=m.sender_email,
-                    subject=scrub_sensitive_text(m.subject),
-                    category=cat,
-                    received_at=m.received_at,
-                    snippet=scrub_sensitive_text(m.snippet),
-                    notified=(cat in {"important", "interesting"}),
-                )
+            self._remember(m, cat, seen=record_seen)
             if cat == "important":
                 important.append(m)
             elif cat == "interesting":
@@ -575,7 +583,7 @@ class GmailSkill(BaseSkill):
         limit = self.runtime.config.gmail.latest_messages_limit
         msg = await self.list_latest(limit=limit)
         sent = await self.runtime.notifications.notify(
-            msg.text, priority=Priority.NORMAL, buttons=msg.buttons
+            msg.text, category="mail", priority=Priority.NORMAL, buttons=msg.buttons
         )
         logger.info("Gmail daily mail %s (limit=%d)", "sent" if sent else "suppressed", limit)
 

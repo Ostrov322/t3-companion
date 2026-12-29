@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from t3_companion.config import NotificationsConfig
@@ -13,7 +13,7 @@ from t3_companion.core.storage import SQLiteStorage
 from t3_companion.core.types import InlineButton, OutgoingMessage, Priority
 from t3_companion.logging_setup import GLOBAL_REDACTOR
 
-DeliverFunc = Callable[[int, OutgoingMessage], Awaitable[None]]
+DeliverFunc = Callable[[str, str, int | None, OutgoingMessage], Awaitable[bool]]
 
 logger = logging.getLogger(__name__)
 
@@ -33,13 +33,11 @@ class NotificationManager:
         timezone: ZoneInfo,
         storage: SQLiteStorage,
         deliver: DeliverFunc,
-        default_chat_ids: list[int],
     ) -> None:
         self._config = config
         self._tz = timezone
         self._storage = storage
         self._deliver = deliver
-        self._default_chat_ids = list(default_chat_ids)
         self._recent_dedup: dict[str, float] = {}
 
     def _enabled_since(self, key: str) -> float | None:
@@ -89,7 +87,10 @@ class NotificationManager:
             logger.info("Global notifications %s", "enabled" if enabled else "muted")
 
     def is_quiet_hours(self, now: datetime | None = None) -> bool:
-        """Return True if local time in configured timezone falls inside quiet hours."""
+        return self.quiet_until(now) is not None
+
+    def quiet_until(self, now: datetime | None = None) -> float | None:
+        """End of the current quiet period in the live user timezone, if any."""
         enabled_override = self._storage.get_setting("quiet_hours_enabled")
         enabled = (
             enabled_override.lower() == "true"
@@ -97,24 +98,24 @@ class NotificationManager:
             else self._config.quiet_hours_enabled
         )
         if not enabled:
-            return False
+            return None
 
         start_str = self._storage.get_setting("quiet_hours_start") or self._config.quiet_hours_start
         end_str = self._storage.get_setting("quiet_hours_end") or self._config.quiet_hours_end
         sh, sm = _parse_hhmm(start_str)
         eh, em = _parse_hhmm(end_str)
 
-        local = (now or datetime.now(self._tz)).astimezone(self._tz)
-        current_min = local.hour * 60 + local.minute
-        start_min = sh * 60 + sm
-        end_min = eh * 60 + em
-
-        if start_min == end_min:
-            return False
-        if start_min < end_min:
-            return start_min <= current_min < end_min
-        # Overnight window (e.g., 23:00 -> 08:00)
-        return current_min >= start_min or current_min < end_min
+        tz_name = self._storage.get_setting("timezone")
+        tz = ZoneInfo(tz_name) if tz_name else self._tz
+        local = (now or datetime.now(tz)).astimezone(tz)
+        current = local.hour * 60 + local.minute
+        start, end = sh * 60 + sm, eh * 60 + em
+        if (current - start) % 1440 >= (end - start) % 1440:
+            return None
+        until = local.replace(hour=eh, minute=em, second=0, microsecond=0)
+        if current >= end:
+            until += timedelta(days=1)
+        return until.timestamp()
 
     async def notify(
         self,
@@ -125,11 +126,12 @@ class NotificationManager:
         dedup_key: str | None = None,
         buttons: list[list[InlineButton]] | None = None,
         chat_id: int | None = None,
+        channel: str = "telegram",
         now: datetime | None = None,
     ) -> bool:
         return await self.notify_result(
             text, category=category, priority=priority, dedup_key=dedup_key, buttons=buttons,
-            chat_id=chat_id, now=now,
+            chat_id=chat_id, channel=channel, now=now,
         ) == "sent"
 
     async def notify_result(
@@ -141,10 +143,11 @@ class NotificationManager:
         dedup_key: str | None = None,
         buttons: list[list[InlineButton]] | None = None,
         chat_id: int | None = None,
+        channel: str = "telegram",
         now: datetime | None = None,
     ) -> str:
         """Use the same delivery policy for agent hooks and internal notifications."""
-        if category not in {"pr", "t3", "general"}:
+        if category not in {"pr", "t3", "general", "monitor", "browser", "mail", "news", "reminder"}:
             raise ValueError("Unknown notification category")
         if (not self.is_notifications_enabled() or (category == "pr" and self.is_pr_muted())
                 or (category == "t3" and self.is_t3_muted())):
@@ -153,12 +156,10 @@ class NotificationManager:
         if priority != Priority.CRITICAL and self.is_quiet_hours(now):
             logger.info("Notification suppressed by quiet hours (priority=%s)", priority)
             return "quiet_hours"
-        targets = [chat_id] if chat_id is not None else self._default_chat_ids
-        if not targets:
-            logger.info("Notification suppressed: no recipients")
-            return "no_recipients"
+        if category == "reminder" and chat_id is None:
+            raise ValueError("A reminder must have an explicit recipient")
         if dedup_key:
-            key = f"{category}:{dedup_key}"
+            key = f"{category}:{channel}:{chat_id}:{dedup_key}"
             ts = time.monotonic()
             cutoff = ts - self._config.dedup_window_seconds
             if len(self._recent_dedup) >= 512:
@@ -167,15 +168,14 @@ class NotificationManager:
                 return "deduplicated"
             # Reserve before awaiting delivery; a parallel hook must not repeat this event.
             self._recent_dedup[key] = ts
+        sent = False
         try:
             msg = OutgoingMessage(text=GLOBAL_REDACTOR.redact(text), buttons=buttons or [])
-            for target in targets:
-                await self._deliver(target, msg)
-        except BaseException:
-            if dedup_key and self._recent_dedup.get(key) == ts:
+            sent = await self._deliver(category, channel, chat_id, msg)
+            return "sent" if sent else "no_recipients"
+        finally:
+            if not sent and dedup_key and self._recent_dedup.get(key) == ts:
                 self._recent_dedup.pop(key, None)
-            raise
-        return "sent"
 
     async def evaluate_threshold_alert(
         self,
@@ -214,7 +214,7 @@ class NotificationManager:
             breach_count += 1
             if not active and breach_count >= hysteresis_samples:
                 if (ts - last_notified) >= cooldown:
-                    sent = await self.notify(alert_text, priority=priority)
+                    sent = await self.notify(alert_text, category="monitor", priority=priority)
                     self._storage.save_alert_state(
                         alert_key=alert_key,
                         active=True,
@@ -241,7 +241,7 @@ class NotificationManager:
             return "idle"
 
         if active and recovered:
-            sent = await self.notify(recovery_text, priority=Priority.NORMAL)
+            sent = await self.notify(recovery_text, category="monitor", priority=Priority.NORMAL)
             self._storage.save_alert_state(
                 alert_key=alert_key,
                 active=False,

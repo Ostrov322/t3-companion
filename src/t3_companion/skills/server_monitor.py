@@ -89,6 +89,8 @@ class ServerMonitorSkill(BaseSkill):
                 handler="monitor.check",
                 interval_seconds=cfg.check_interval_seconds,
             )
+        else:
+            runtime.scheduler.cancel_job("sys:monitor_check")
 
     async def handle_command(self, req: CommandRequest) -> OutgoingMessage:
         if req.command == "status":
@@ -192,7 +194,10 @@ class ServerMonitorSkill(BaseSkill):
         return OutgoingMessage(text="\n".join(lines))
 
     async def _scheduled_check(self, payload: dict[str, Any]) -> None:
-        await self.evaluate_alerts()
+        assert self.runtime
+        cfg = self.runtime.config.monitor
+        if cfg.enabled and cfg.proactive_alerts_enabled and cfg.check_interval_seconds > 0:
+            await self.evaluate_alerts()
 
     async def evaluate_alerts(self, *, now_ts: float | None = None) -> list[str]:
         """Run one threshold & service evaluation cycle with hysteresis and recovery notices."""

@@ -213,6 +213,14 @@ class NewsSkillTests(unittest.IsolatedAsyncioTestCase):
             assert isinstance(skill, NewsSkill)
             first = await skill.build_news_digest(mode="rss", incremental=True)
             self.assertIn("Blog post about reasoning", first.text)
+            self.assertFalse(engine.storage.is_news_item_seen("rss:1"))
+            cfg.news.daily_digest_enabled = True
+            engine.notifications.set_notifications_enabled(False)
+            await skill._run_daily_digest({})
+            self.assertFalse(engine.storage.is_news_item_seen("rss:1"))
+            engine.notifications.set_notifications_enabled(True)
+            await skill._run_daily_digest({})
+            self.assertTrue(engine.storage.is_news_item_seen("rss:1"))
             second = await skill.build_news_digest(mode="rss", incremental=True)
             self.assertIn("Новых AI-новостей", second.text)
         finally:

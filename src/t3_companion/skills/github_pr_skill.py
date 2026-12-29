@@ -74,6 +74,7 @@ class GitHubPRSkill(BaseSkill):
     async def _sync_links(self, event: Event) -> None:
         assert self.runtime
         # When several threads link the same PR, prefer the one with an active T3 watch.
+        complete = event.payload.get("complete", True)
         links: dict[str, tuple[str, bool]] = {}
         for thread in event.payload["threads"]:
             for pr in thread.pull_requests:
@@ -85,10 +86,14 @@ class GitHubPRSkill(BaseSkill):
                 if len(self._active()) >= self.runtime.config.github_pr.max_watched_prs:
                     continue
                 watch = PRWatch(key, "t3")
+            elif not complete and watch.agent_watching and not watching:
+                continue
             elif watch.state != "active" or (watch.thread_link, watch.agent_watching) == (url, watching):
                 continue
             watch.thread_link, watch.agent_watching = url, watching
             self._save(watch)
+        if not complete:
+            return
         for watch in self._active():
             if watch.agent_watching and watch.key not in links:
                 watch.agent_watching = False
@@ -260,7 +265,10 @@ class GitHubPRSkill(BaseSkill):
                 return self._render(self.t(en="Check in progress.", ru="Проверка уже идёт."))
             t3 = self.runtime.registry.get_skill("t3_code")
             if cfg.sync_t3_threads and self.runtime.config.t3_code.enabled and isinstance(t3, T3CodeSkill):
-                await t3.sync_pr_links()
+                try:
+                    await t3.sync_pr_links()
+                except (OSError, ValueError):
+                    logger.warning("T3 snapshot unavailable; checking previously linked PRs")
             await self.poll(manual=True)
             return self._render()
         if action in {"watch", "unwatch"} and len(args) == 2:

@@ -27,6 +27,7 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"(/(?:webhooks|interactions)/[0-9]+/)[^/\s?]+"),
     # Discord bot tokens (base64_id.timestamp.hmac)
     re.compile(r"\b[MN][A-Za-z0-9_-]{22,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b"),
 )
@@ -85,6 +86,10 @@ class RedactingFilter(logging.Filter):
         except Exception:
             record.msg = self._redactor.redact(str(record.msg))
             record.args = None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.stack_info:
+            record.stack_info = self._redactor.redact(record.stack_info)
         if record.exc_text:
             record.exc_text = self._redactor.redact(record.exc_text)
         return True

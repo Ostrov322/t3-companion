@@ -13,7 +13,7 @@ from t3_companion.core.storage import SQLiteStorage
 from t3_companion.integrations.github_pr import (
     GitHubError, PRRef, PRSnapshot, RateLimited, Remark, StdlibGitHubPRClient,
 )
-from t3_companion.integrations.t3_code import parse_t3_threads_json
+from t3_companion.integrations.t3_code import PartialThreadList, parse_t3_threads_json
 from t3_companion.skills.github_pr_skill import GitHubPRSkill
 from t3_companion.skills.t3_code_skill import T3CodeSkill
 from t3_companion.transport.dry_run import DryRunBotClient, DryRunTransport
@@ -150,6 +150,22 @@ class PRSkillTests(unittest.IsolatedAsyncioTestCase):
         assert isinstance(self.engine.transport, DryRunTransport)
         await self.engine.transport.inject_text(text, user_id=42, chat_id=42)
         return self.sent[-1].message.text
+
+    async def test_unavailable_or_partial_discovery_preserves_agent_watch(self):
+        await self.t3.poll_status_transitions()
+        cutoff = self.engine.storage.get_setting("t3_last_poll_start")
+        self.adapter.list_all_threads.return_value = PartialThreadList()
+        await self.t3.poll_status_transitions()
+        self.assertEqual(self.engine.storage.get_setting("t3_last_poll_start"), cutoff)
+        self.assertTrue(self.engine.storage.pr_watches()[REF.key].agent_watching)
+        self.adapter.list_all_threads.side_effect = ConnectionError("T3 unavailable")
+        await self.command("/pr check")
+        self.github.fetch.assert_awaited_once()
+        self.assertTrue(self.engine.storage.pr_watches()[REF.key].agent_watching)
+        self.adapter.list_all_threads.side_effect = None
+        self.adapter.list_all_threads.return_value = []
+        await self.t3.poll_status_transitions()
+        self.assertFalse(self.engine.storage.pr_watches()[REF.key].agent_watching)
 
     async def test_auto_discovery_baseline_ci_reviews_conflicts_and_merge(self):
         await self.t3.poll_status_transitions()

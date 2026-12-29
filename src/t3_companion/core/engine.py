@@ -16,6 +16,7 @@ from t3_companion.core.skill import (
     CommandRequest,
     SkillRegistry,
     SkillRuntime,
+    request_channel,
 )
 from t3_companion.core.storage import SQLiteStorage
 from t3_companion.core.types import (
@@ -84,6 +85,11 @@ class CompanionEngine:
         }
         if extra_channels:
             self.channels.update(extra_channels)
+        for _, incoming in self.channels.values():
+            if isinstance(incoming, DiscordGatewayTransport):
+                incoming.authorize = lambda user, guild: self._is_authorized(
+                    "discord", user, "guild" if guild else "private", guild
+                )
 
         self.registry = registry
         self.ai_router = ai_router or AIRouter(config.ai)
@@ -94,17 +100,11 @@ class CompanionEngine:
         )
         self.event_bus = EventBus()
         self.scheduler = Scheduler(storage)
-        default_chats = (
-            list(config.telegram.allowed_user_ids)
-            if config.telegram.enabled
-            else list(config.discord.allowed_user_ids)
-        )
         self.notifications = NotificationManager(
             config=config.notifications,
             timezone=config.app.tz,
             storage=storage,
             deliver=self._deliver_notification,
-            default_chat_ids=default_chats,
         )
         self.runtime = SkillRuntime(
             config=config,
@@ -121,32 +121,48 @@ class CompanionEngine:
         return resolve_lang(self.storage, self.config)
 
     def _client_for(self, channel: str) -> BotClient:
-        entry = self.channels.get(channel)
-        return entry[0] if entry else self.bot_client
+        return self.channels[channel][0]
 
-    async def _deliver_notification(self, chat_id: int, message: OutgoingMessage) -> None:
-        # Deliver to Telegram if active and chat_id is a Telegram user/chat
-        if "telegram" in self.channels and (
-            chat_id in self.config.telegram.allowed_user_ids or self.config.app.dry_run
-        ):
-            await self.channels["telegram"][0].send_message(chat_id, message)
+    async def _deliver_notification(
+        self, category: str, channel: str, chat_id: int | None, message: OutgoingMessage
+    ) -> bool:
+        """Plan one broadcast, or a single private delivery, never both."""
+        targets: set[tuple[str, int, bool]] = set()
+        for name in self.channels:
+            if chat_id is not None and name != channel:
+                continue
+            cfg = self.config.discord if name == "discord" else self.config.telegram
+            if not cfg.enabled:
+                continue
+            if name == "discord" and chat_id is None and category != "mail":
+                discord = self.config.discord
+                target = discord.notification_channels.get(category, discord.notify_channel_id)
+                if target:
+                    targets.add((name, target, False))
+                    continue
+            users = set(cfg.allowed_user_ids)
+            if chat_id is not None:
+                users = {chat_id} if chat_id in users or self.config.app.dry_run else set()
+            targets.update((name, uid, name == "discord") for uid in users)
 
-        # Also mirror proactive notifications to Discord if enabled
-        if "discord" in self.channels and self.config.discord.enabled:
-            d_client = self.channels["discord"][0]
-            target_ch = self.config.discord.notify_channel_id
-            if target_ch > 0:
-                await d_client.send_message(target_ch, message)
-            elif isinstance(d_client, DiscordAPIClient):
-                for uid in self.config.discord.allowed_user_ids:
-                    try:
-                        dm_id = await d_client.open_dm_channel(uid)
-                        await d_client.send_message(dm_id, message)
-                    except Exception as exc:
-                        logger.warning("Failed to DM Discord user %s: %s", uid, exc)
-            else:
-                for uid in self.config.discord.allowed_user_ids:
-                    await d_client.send_message(uid, message)
+        sent = False
+        error = None
+        for name, recipient, dm in sorted(targets):
+            client = self._client_for(name)
+            try:
+                if isinstance(client, DiscordAPIClient):
+                    cid = await client.open_dm_channel(recipient) if dm else recipient
+                    await client.send_notification(cid, message, category)
+                else:
+                    await client.send_message(recipient, message)
+                sent = True
+            except Exception as exc:
+                # A blocked DM must not interrupt delivery to other destinations.
+                logger.warning("%s notification delivery failed (%s)", name, type(exc).__name__)
+                error = exc
+        if not sent and error:
+            raise error
+        return sent
 
     async def start(self) -> None:
         if self._started:
@@ -203,14 +219,25 @@ class CompanionEngine:
 
     async def handle_update(self, update: IncomingUpdate) -> None:
         """Process one normalized inbound update with idempotency and auth enforcement."""
-        if not self.storage.mark_update_processed(update.update_id):
+        if update.channel not in self.channels:
+            return
+        if not self.storage.mark_update_processed(update.update_id, update.channel):
             logger.debug("Skipping duplicate update_id=%s", update.update_id)
             return
 
-        if update.message is not None:
-            await self._handle_message(update.channel, update.message)
-        elif update.callback is not None:
-            await self._handle_callback(update.channel, update.callback)
+        event = update.message or update.callback
+        if (event and update.channel == "discord" and event.guild_id is not None
+                and not event.interaction_token):
+            # Plain guild messages have no private response token. Never reply publicly.
+            return
+        token = request_channel.set(update.channel)
+        try:
+            if update.message is not None:
+                await self._handle_message(update.channel, update.message)
+            elif update.callback is not None:
+                await self._handle_callback(update.channel, update.callback)
+        finally:
+            request_channel.reset(token)
 
     async def _handle_message(self, channel: str, msg: IncomingMessage) -> None:
         if not self._is_authorized(channel, msg.user_id, msg.chat_type, msg.guild_id):
@@ -329,8 +356,8 @@ class CompanionEngine:
             response = OutgoingMessage(
                 text=tr(
                     lang,
-                    en=f"⚠️ Error executing /{cmd_name}: {exc}",
-                    ru=f"⚠️ Ошибка выполнения /{cmd_name}: {exc}",
+                    en="⚠️ Could not execute the command. Please try again later.",
+                    ru="⚠️ Не удалось выполнить команду. Попробуйте позже.",
                 )
             )
 
@@ -454,9 +481,14 @@ class CompanionEngine:
             )
             return
 
-        result = await skill.invoke_tool(
-            tool_spec.name, ai_resp.tool_call.arguments, chat_id=msg.chat_id, user_id=msg.user_id
-        )
+        try:
+            result = await skill.invoke_tool(
+                tool_spec.name, ai_resp.tool_call.arguments, chat_id=msg.chat_id, user_id=msg.user_id
+            )
+        except Exception:
+            result = self._action_error(msg.user_id, f"tool:{tool_spec.name}", channel)
+            await client.send_message(msg.chat_id, result)
+            return
         self.storage.record_audit(
             user_id=msg.user_id,
             action=f"tool:{tool_spec.name}",
@@ -539,26 +571,46 @@ class CompanionEngine:
 
         await client.answer_callback(cb.callback_id)
 
+        try:
+            res = await self._callback_result(cb)
+        except Exception:
+            res = self._action_error(cb.user_id, "callback_query", channel)
+        if res is None:
+            res = OutgoingMessage(tr(lang, en="This button is no longer available.",
+                                     ru="Эта кнопка больше недоступна."))
+        if cb.data.startswith("confirm:") or (channel == "discord" and cb.message_id > 0
+                                             and ":toggle_" in cb.data):
+            await client.edit_message(cb.chat_id, cb.message_id, res)
+        else:
+            await client.send_message(cb.chat_id, res)
+
+    def _action_error(self, user_id: int, action: str, channel: str) -> OutgoingMessage:
+        logger.exception("Error handling %s via %s", action, channel)
+        self.storage.record_audit(user_id=user_id, action=action, permission=PermissionLevel.ACTION.value,
+                                  outcome="error", details={"channel": channel})
+        return OutgoingMessage(tr(self._lang(), en="Action failed. Please try again later.",
+                                  ru="Не удалось выполнить действие. Попробуйте позже."))
+
+    async def _callback_result(self, cb: IncomingCallback) -> OutgoingMessage | None:
+        lang = self._lang()
         parts = cb.data.split(":", 2)
         if len(parts) < 2:
-            return
+            return None
         prefix, action = parts[0], parts[1]
         payload = parts[2] if len(parts) == 3 else ""
 
         if prefix == "confirm" and action in {"yes", "no"}:
-            res = await self.permissions.consume_confirmation(
+            return await self.permissions.consume_confirmation(
                 token=payload,
                 user_id=cb.user_id,
                 chat_id=cb.chat_id,
                 approved=(action == "yes"),
                 lang=lang,
             )
-            await client.edit_message(cb.chat_id, cb.message_id, res)
-            return
 
         skill = self.registry.get_skill(prefix)
         if skill is None:
-            return
+            return None
         req = CallbackRequest(
             skill_name=prefix,
             action=action,
@@ -568,12 +620,7 @@ class CompanionEngine:
             message_id=cb.message_id,
             callback_id=cb.callback_id,
         )
-        res = await skill.handle_callback(req)
-        if res is not None:
-            if channel == "discord" and cb.message_id > 0 and action.startswith("toggle_"):
-                await client.edit_message(cb.chat_id, cb.message_id, res)
-            else:
-                await client.send_message(cb.chat_id, res)
+        return await skill.handle_callback(req)
 
 
 def build_default_registry(

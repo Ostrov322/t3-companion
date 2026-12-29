@@ -50,6 +50,16 @@ gateway_url = "wss://gateway.discord.gg/?v=10&encoding=json"
 request_timeout_seconds = 25
 enable_message_content_intent = false  # Not needed for Slash Commands & buttons
 
+[discord.notification_channels]
+# Optional overrides for non-personal alerts. Omit to use notify_channel_id; 0 forces DMs.
+# Mail always goes to allowed users by DM. Reminders go only to their creator.
+# monitor = 0
+# t3 = 0
+# pr = 0
+# news = 0
+# browser = 0
+# general = 0
+
 [notifications]
 quiet_hours_enabled = false
 quiet_hours_start = "23:00"            # Local time in app.timezone
